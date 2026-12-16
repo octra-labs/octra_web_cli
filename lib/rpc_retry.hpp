@@ -61,6 +61,18 @@ inline nlohmann::json rpc_reply_error(const std::string& body) {
     return {{"id", value["id"]}, {"error", *error}};
 }
 
+inline std::string rpc_unavailable(const std::string& method, const std::string& body) {
+    const auto text = method + " is not available on this RPC (HTTP 403), choose another RPC in settings";
+    JsonShape shape;
+    if (body.empty() || body.size() > rpc_refusal_limit || !nlohmann::json::sax_parse(body, &shape)) return text;
+    const auto value = nlohmann::json::parse(body, nullptr, false);
+    const auto error = value.find("error");
+    if (error == value.end() || !error->is_object()) return text;
+    const auto message = error->find("message");
+    if (message == error->end() || !message->is_string() || message->get_ref<const std::string&>().empty()) return text;
+    return text + ", RPC reply: " + message->get<std::string>();
+}
+
 inline bool rpc_state_changed(const std::string& body) {
     const auto reply = rpc_reply_error(body);
     if (reply.is_null() || reply.at("id").is_null()) return false;
@@ -99,6 +111,7 @@ inline RpcStep rpc_step(const RpcBody& reply) {
     case RpcLink::answered:
         break;
     }
+    if (rpc_closed(reply.status)) return {RpcFault::none, true, std::to_string(reply.status)};
     const bool capacity = rpc_capacity(reply.body);
     if (rpc_refusal(reply.status)) return {RpcFault::capacity, capacity && reply.status == 429, std::to_string(reply.status)};
     if (rpc_gateway(reply.status)) return {RpcFault::network, false, std::to_string(reply.status)};
@@ -130,7 +143,7 @@ inline std::string rpc_condition(RpcFault fault) {
     case RpcFault::deadline:
         return "request deadline reached";
     case RpcFault::state:
-        return "committed state changed during read; retry";
+        return "committed state changed during read, retry";
     case RpcFault::network:
     case RpcFault::none:
         break;

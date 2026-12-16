@@ -26,6 +26,8 @@ WalletRead read_program_wallet(
 class ProgramWallet {
     std::string address_;
     std::string rpc_url_;
+    std::string chain_id_;
+    std::string signing_domain_;
     std::string public_key_b64_;
     std::array<uint8_t, 64> secret_key_{};
     bool locked_ = false;
@@ -33,6 +35,8 @@ class ProgramWallet {
     ProgramWallet(
         std::string address,
         std::string rpc_url,
+        std::string chain_id,
+        std::string signing_domain,
         std::string public_key_b64,
         const std::array<uint8_t, 64>& secret_key);
 
@@ -50,6 +54,8 @@ public:
 
     const std::string& address() const;
     const std::string& rpc_url() const;
+    const std::string& chain_id() const;
+    const std::string& signing_domain() const;
     const std::string& public_key_b64() const;
     const uint8_t* secret_key() const;
     void clear();

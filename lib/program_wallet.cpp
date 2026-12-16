@@ -18,6 +18,7 @@
 #include <openssl/evp.h>
 
 #include "../crypto_utils.hpp"
+#include "known_networks.hpp"
 #include "limited_file.hpp"
 #include "program_cli_detail.hpp"
 
@@ -311,10 +312,14 @@ bool address_text_ok(const std::string& value) {
 ProgramWallet::ProgramWallet(
     std::string address,
     std::string rpc_url,
+    std::string chain_id,
+    std::string signing_domain,
     std::string public_key_b64,
     const std::array<uint8_t, 64>& secret_key)
     : address_(std::move(address)),
       rpc_url_(std::move(rpc_url)),
+      chain_id_(std::move(chain_id)),
+      signing_domain_(std::move(signing_domain)),
       public_key_b64_(std::move(public_key_b64)) {
     locked_ = try_mlock(secret_key_.data(), secret_key_.size());
     std::memcpy(secret_key_.data(), secret_key.data(), secret_key_.size());
@@ -323,6 +328,8 @@ ProgramWallet::ProgramWallet(
 ProgramWallet::ProgramWallet(ProgramWallet&& other) noexcept
     : address_(std::move(other.address_)),
       rpc_url_(std::move(other.rpc_url_)),
+      chain_id_(std::move(other.chain_id_)),
+      signing_domain_(std::move(other.signing_domain_)),
       public_key_b64_(std::move(other.public_key_b64_)) {
     locked_ = try_mlock(secret_key_.data(), secret_key_.size());
     std::memcpy(secret_key_.data(), other.secret_key_.data(), secret_key_.size());
@@ -334,6 +341,8 @@ ProgramWallet& ProgramWallet::operator=(ProgramWallet&& other) noexcept {
     clear();
     address_ = std::move(other.address_);
     rpc_url_ = std::move(other.rpc_url_);
+    chain_id_ = std::move(other.chain_id_);
+    signing_domain_ = std::move(other.signing_domain_);
     public_key_b64_ = std::move(other.public_key_b64_);
     locked_ = try_mlock(secret_key_.data(), secret_key_.size());
     std::memcpy(secret_key_.data(), other.secret_key_.data(), secret_key_.size());
@@ -353,6 +362,14 @@ const std::string& ProgramWallet::rpc_url() const {
     return rpc_url_;
 }
 
+const std::string& ProgramWallet::chain_id() const {
+    return chain_id_;
+}
+
+const std::string& ProgramWallet::signing_domain() const {
+    return signing_domain_;
+}
+
 const std::string& ProgramWallet::public_key_b64() const {
     return public_key_b64_;
 }
@@ -368,6 +385,8 @@ void ProgramWallet::clear() {
     address_.clear();
     if (!rpc_url_.empty()) secure_zero(rpc_url_.data(), rpc_url_.size());
     rpc_url_.clear();
+    chain_id_.clear();
+    signing_domain_.clear();
     public_key_b64_.clear();
 }
 
@@ -404,17 +423,17 @@ WalletRead read_program_wallet(
     if (document.is_discarded() || !document.is_object() ||
         !document.contains("priv") || !document["priv"].is_string() ||
         !document.contains("addr") || !document["addr"].is_string() ||
-        (document.contains("rpc") && !document["rpc"].is_string())) {
+        (document.contains("rpc") && !document["rpc"].is_string()) ||
+        (document.contains("chain_id") && !document["chain_id"].is_string()) ||
+        (document.contains("signing_domain") && !document["signing_domain"].is_string())) {
         out.error = "Program wallet data is invalid";
         return out;
     }
     auto& private_text = document["priv"].get_ref<std::string&>();
     const auto& address = document["addr"].get_ref<const std::string&>();
-    const std::string rpc_url = document.contains("rpc")
-        ? document["rpc"].get<std::string>()
-        : "https://devnet.octrascan.io/rpc";
-    if (!address_text_ok(address) || rpc_url.empty() ||
-        rpc_url.size() > detail::max_path_bytes) {
+    const auto known = octra::known_fields({document.value("rpc", ""),
+        document.value("chain_id", ""), document.value("signing_domain", "")});
+    if (!address_text_ok(address) || known.rpc.size() > detail::max_path_bytes) {
         out.error = "Program wallet data is invalid";
         return out;
     }
@@ -458,7 +477,9 @@ WalletRead read_program_wallet(
     try {
         ProgramWallet wallet(
             address,
-            rpc_url,
+            known.rpc,
+            known.chain,
+            known.domain,
             base64_encode(public_key.data(), public_key.size()),
             secret);
         out.wallet.emplace(std::move(wallet));

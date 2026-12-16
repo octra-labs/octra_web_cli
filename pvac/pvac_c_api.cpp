@@ -196,6 +196,30 @@ int pvac_dec_value_legacy_i64(pvac_pubkey pk, pvac_seckey sk, pvac_cipher ct,
     }
 }
 
+int pvac_owner_display_i64(pvac_pubkey pk, pvac_seckey sk, pvac_cipher ct, int64_t* value_out) {
+    if (!pk || !sk || !ct || !value_out) return 0;
+    try {
+        const auto& cipher = *CT(ct);
+        const auto& owner = *PK(pk);
+        if (cipher.slots != 1 || !pvac::is_cipher_compatible_with_pubkey(owner, cipher)
+            || pvac_cipher_has_key_bound_material(ct)) return 0;
+        bool base = false;
+        for (const auto& layer : cipher.L) {
+            if (layer.rule != pvac::RRule::BASE) continue;
+            if (layer.seed.ztag != pvac::prg_layer_ztag(owner.canon_tag, layer.seed.nonce))
+                return 0;
+            base = true;
+        }
+        if (!base) return 0;
+        auto historical = owner;
+        pvac::legacy_v1_matrix(historical);
+        const auto value = pvac::dec_value_legacy_mask(historical, *SK(sk), cipher);
+        return pvac::fp_to_i64(value, *value_out) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
 void pvac_dec_value_fp(pvac_pubkey pk, pvac_seckey sk, pvac_cipher ct,
                        uint64_t* lo_out, uint64_t* hi_out) {
     if (!lo_out || !hi_out) return;

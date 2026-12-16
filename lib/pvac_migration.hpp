@@ -29,12 +29,12 @@ inline int proof_policy(const nlohmann::json& status) {
 
 inline void require_proof_policy(int prepared, int current) {
     if (prepared != current)
-        throw RpcStateError("proof policy changed; nothing sent; prepare the transaction again");
+        throw RpcStateError("proof policy changed, nothing sent, prepare the transaction again");
 }
 
 inline bool profile_math(const nlohmann::json& runtime) {
     if (runtime.is_object() &&
-        runtime.value("schema", nlohmann::json{}) == "octra-runtime-release-v1" &&
+        runtime.value("schema", nlohmann::json{}) == "octra-runtime-release" &&
         runtime.value("chain_id", nlohmann::json{}) == "octra-devnet-9871-cluster" &&
         runtime.value("consensus_rules_id", nlohmann::json{}) == "finalized_rejection_commitment" &&
         runtime.value("consensus_profile", nlohmann::json{}) == 16) {
@@ -50,9 +50,7 @@ inline bool cipher_route(const nlohmann::json& status) {
     return status.is_object() &&
         status.value("cipher_proof_rule", nlohmann::json{}) == "active" &&
         status.value("can_cipher_proof_migrate", nlohmann::json{}) == true &&
-        (status.value("cipher_format", nlohmann::json{}) == "proven" ||
-         (!status.contains("cipher_format") &&
-          status.value("cipher_class", nlohmann::json{}) == "v3")) &&
+        status.value("cipher_class", nlohmann::json{}) == "proven" &&
         status.value("key_class", nlohmann::json{}) == "historical";
 }
 

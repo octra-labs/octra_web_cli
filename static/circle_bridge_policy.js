@@ -12,16 +12,28 @@ const CircleBridgePolicy = (() => {
     max_wasm_bytes: '33554432'
   })
 
-  const deployPayload = (profile = 'public') => {
-    if (profile !== 'public' && profile !== 'sealed') {
-      throw new Error('circle.deploy profile must be public or sealed')
+  const deployResourceMode = (privacyClass, resourceMode) => (
+    ['scoped', 'circle'].includes(privacyClass) && resourceMode === 'public_resources'
+      ? 'sealed_read'
+      : resourceMode
+  )
+
+  const deployPayload = (profile = 'public', resourceMode) => {
+    if (!['public', 'sealed', 'scoped', 'circle'].includes(profile)) {
+      throw new Error('circle.deploy privacy class is invalid')
     }
-    const sealed = profile === 'sealed'
+    const resources = resourceMode || (profile === 'public' ? 'public_resources' : 'sealed_read')
+    if (!['public_resources', 'sealed_read'].includes(resources)) {
+      throw new Error('circle.deploy resource mode is invalid')
+    }
+    if (['scoped', 'circle'].includes(profile) && resources === 'public_resources') {
+      throw new Error('private circle cannot publish resources')
+    }
     return {
       runtime: 'octb',
-      privacy_class: sealed ? 'sealed' : 'public',
+      privacy_class: profile,
       browser_mode: 'native_sealed',
-      resource_mode: sealed ? 'sealed_read' : 'public_resources',
+      resource_mode: resources,
       code_b64: null,
       policy_hash: null,
       members_root: null,
@@ -44,8 +56,10 @@ const CircleBridgePolicy = (() => {
     return raw.toString()
   }
 
+  const validFee = value => typeof value === 'string' && /^[1-9][0-9]{0,7}$/.test(value) && BigInt(value) <= 10000000n
+
   const paymentTerms = (fee, amount = '0', count = 1, reference = '1000') => {
-    if (typeof fee !== 'string' || !/^[1-9][0-9]*$/.test(fee) || BigInt(fee) > 10000000n
+    if (!validFee(fee)
       || !Number.isSafeInteger(count) || count < 1 || count > 64
       || typeof reference !== 'string' || !/^[1-9][0-9]*$/.test(reference))
       throw new Error('invalid transaction fee')
@@ -59,7 +73,7 @@ const CircleBridgePolicy = (() => {
     return `fee: ${fee} ou (${oct(fee)} OCT)\ntotal OCT debit: ${oct(total)}${warning}`
   }
 
-  const callTerms = (circleId, payload, amount, fixedMethod = '') => {
+  const callTerms = (circleId, payload, amount, fixedMethod = '', minimum = null) => {
     if (!validCircleId(circleId) || payload.address
       || (payload.circle_id && payload.circle_id !== circleId)) {
       throw new Error('bridge target override denied')
@@ -74,11 +88,11 @@ const CircleBridgePolicy = (() => {
     if (fixedMethod && payload.amount !== undefined && payload.amount !== '0') {
       throw new Error('management call amount must be zero')
     }
-    const fee = payload.ou || payload.fee || '1000'
-    if (typeof fee !== 'string' || !/^[1-9][0-9]{0,18}$/.test(fee)
-      || BigInt(fee) > 10000000n) {
-      throw new Error('invalid program fee')
-    }
+    if (!validFee(minimum)) throw new Error('circle call fee unavailable')
+    const fee = payload.ou || payload.fee || minimum
+    if (!validFee(fee)) throw new Error('invalid program fee')
+    if (BigInt(fee) < BigInt(minimum))
+      throw new Error(`circle call fee below current minimum of ${minimum} ou`)
     const text = (name) => {
       const value = payload[name] ?? ''
       if (typeof value !== 'string') throw new Error(`invalid program field: ${name}`)
@@ -117,7 +131,7 @@ const CircleBridgePolicy = (() => {
     const exact = (value, depth = 0) => {
       if (depth > 32) throw new Error('program parameters too deep')
       if (typeof value === 'number' && !Number.isSafeInteger(value))
-        throw new Error('program numbers must be safe integers; use params_raw for larger values')
+        throw new Error('program numbers must be safe integers, use params_raw for larger values')
       if (value && typeof value === 'object') Object.values(value).forEach(item => exact(item, depth + 1))
     }
     exact(params)
@@ -130,7 +144,7 @@ const CircleBridgePolicy = (() => {
       `\\u${value.charCodeAt(0).toString(16).padStart(4, '0')}`)
     if (displayParams.length > 65536) throw new Error('program parameters exceed display limit')
     return Object.freeze({body: Object.freeze(body), text:
-      `method: ${method}\ncircle: ${circleId}\namount: ${amount} OCT\n${paymentTerms(fee, amount)}\nparams: ${displayParams}`})
+      `method: ${method}\ncircle: ${circleId}\namount: ${amount} OCT\n${paymentTerms(fee, amount)}\nminimum fee: ${minimum} ou\nparams: ${displayParams}`})
   }
 
   const assetTarget = (activeCircleId, createdCircleIds, requestedCircleId = '') => {
@@ -364,6 +378,7 @@ const CircleBridgePolicy = (() => {
 
   return Object.freeze({
     deployPayload,
+    deployResourceMode,
     validCircleId,
     callAmount,
     callTerms,

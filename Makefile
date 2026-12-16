@@ -15,8 +15,8 @@ CXXFLAGS:=-std=c++17 -O2 $(ARCH) -Wall -pthread
 CFLAGS:=-O2 $(ARCH) -Wall
 PVAC_DIR:=pvac
 PVAC_BUILD:=$(PVAC_DIR)/build
-PROGRAM_SOURCES := lib/program_cli_app.cpp lib/program_cli_adapters.cpp lib/program_cli_runtime.cpp lib/program_rpc_value.cpp lib/program_rpc.cpp lib/program_cli_plan.cpp lib/program_source_plan.cpp lib/program_package_plan.cpp lib/program_terminal.cpp lib/program_wallet.cpp lib/limited_file.cpp
-PROGRAM_HEADERS := lib/program_cli_app.hpp lib/program_cli_adapters.hpp lib/program_cli_runtime.hpp lib/program_rpc_value.hpp lib/program_rpc.hpp lib/program_cli_plan.hpp lib/program_cli_detail.hpp lib/program_terminal.hpp lib/program_wallet.hpp lib/limited_file.hpp
+PROGRAM_SOURCES := lib/program_cli_app.cpp lib/program_cli_adapters.cpp lib/program_cli_runtime.cpp lib/program_rpc_value.cpp lib/program_rpc.cpp lib/program_cli_plan.cpp lib/program_source_plan.cpp lib/program_package_plan.cpp lib/program_web_package.cpp lib/program_terminal.cpp lib/program_wallet.cpp lib/limited_file.cpp
+PROGRAM_HEADERS := lib/program_cli_app.hpp lib/program_cli_adapters.hpp lib/program_cli_runtime.hpp lib/program_rpc_value.hpp lib/program_rpc.hpp lib/program_cli_plan.hpp lib/program_cli_detail.hpp lib/program_web_package.hpp lib/program_terminal.hpp lib/program_wallet.hpp lib/known_networks.hpp lib/limited_file.hpp
 WEB_HEADERS := $(wildcard lib/*.hpp) lib/httplib.h lib/json.hpp rpc_client.hpp wallet.hpp crypto_utils.hpp sanitize.hpp
 
 ifeq ($(UNAME_S),Darwin)

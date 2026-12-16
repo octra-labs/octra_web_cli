@@ -33,13 +33,18 @@ public:
 
 class WalletSigner final : public ProgramSigner {
     ProgramWallet& wallet_;
+    NodeRpc& rpc_;
+    std::string error_;
+
+    bool refuse(const char* reason) noexcept;
 
 public:
-    explicit WalletSigner(ProgramWallet& wallet) noexcept;
+    WalletSigner(ProgramWallet& wallet, NodeRpc& rpc) noexcept;
 
     const std::string& address() const noexcept override;
     const std::string& public_key_b64() const noexcept override;
     bool sign(octra::Transaction& transaction) noexcept override;
+    const std::string& error() const noexcept override;
     void clear() noexcept override;
 };
 

@@ -120,7 +120,7 @@ const pinCall = async (send, body, message) => {
   if (!loaded || [session.address, wallet.address].some(address => address !== loaded.address)
       || [session.generation, wallet.generation].some(generation => String(generation) !== loaded.generation)
       || wallet.rpc_url !== loaded.network)
-    throw new Error('wallet or network changed since this page loaded; reload the page');
+    throw new Error('wallet or network changed since this page loaded, reload the page');
   const pin = await requestPin('authorize transaction', message + '\nwallet: ' + session.address);
   if (!pin) throw new Error('transaction cancelled before signing');
   return send('POST', '/contract/call', { ...approved, pin }, session);

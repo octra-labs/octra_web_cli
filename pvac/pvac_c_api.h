@@ -89,6 +89,7 @@ pvac_cipher pvac_enc_zero_seeded(pvac_pubkey pk, pvac_seckey sk,
 uint64_t pvac_dec_value(pvac_pubkey pk, pvac_seckey sk, pvac_cipher ct);
 int pvac_dec_value_i64(pvac_pubkey pk, pvac_seckey sk, pvac_cipher ct,
                        int64_t* value_out);
+int pvac_owner_display_i64(pvac_pubkey pk, pvac_seckey sk, pvac_cipher ct, int64_t* value_out);
 int pvac_dec_value_legacy_i64(pvac_pubkey pk, pvac_seckey sk, pvac_cipher ct,
                               int64_t* value_out);
 void pvac_dec_value_fp(pvac_pubkey pk, pvac_seckey sk, pvac_cipher ct,

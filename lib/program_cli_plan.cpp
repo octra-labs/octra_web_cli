@@ -229,7 +229,7 @@ std::string help_text(const std::string& name) {
         "input = --file paths are relative to the SOURCE directory\n"
         "network = remote deploy requires a separate operator-selected --check-rpc URL\n"
         "verify = successful verification publishes Program source metadata\n"
-        "secret = deploy reads one PIN from the terminal; PIN arguments are refused\n";
+        "secret = deploy reads one PIN from the terminal, PIN arguments are refused\n";
 }
 
 bool valid_address(const std::string& address) {

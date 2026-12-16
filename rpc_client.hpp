@@ -35,6 +35,7 @@ struct RpcResult {
     int http_status = 0;
     bool unsent = false;
     bool repeated = false;
+    std::string body;
 };
 
 class RpcClient {
@@ -114,9 +115,28 @@ class RpcClient {
         }
     }
 
-    static RpcResult failed(const RpcSent& sent, bool write) {
+    static RpcResult cipher_reply(RpcResult reply, const std::string& addr) {
+        if (!reply.ok) return reply;
+        const auto& data = reply.result;
+        const auto cipher = data.find("cipher");
+        const auto owner = data.find("address");
+        if (cipher == data.end() || !cipher->is_string() ||
+            (owner != data.end() && (!owner->is_string() || *owner != addr))) {
+            reply.ok = false;
+            reply.result = nullptr;
+            reply.error = "invalid encrypted balance response for this wallet";
+        }
+        return reply;
+    }
+
+    static std::string reply_error(const RpcBody& reply, const std::string& method) {
+        return reply.link == RpcLink::answered && rpc_closed(reply.status) ? rpc_unavailable(method, reply.body) : reply.error;
+    }
+
+    static RpcResult failed(const RpcSent& sent, bool write, const std::string& method) {
         const auto& reply = sent.reply;
-        return {false, {}, write && sent.unsent ? reply.error + "; nothing was sent" : reply.error,
+        const auto error = reply_error(reply, method);
+        return {false, {}, write && sent.unsent ? error + ", nothing was sent" : error,
             false, 0, reply.status, sent.unsent, sent.repeated};
     }
 
@@ -139,10 +159,11 @@ public:
         req["id"] = ++id_;
         if (!source.empty()) req["source"] = source;
         const bool write = rpc_write(method);
-        const auto sent = exchange(method, req.dump(), timeout_sec, write);
-        if (!sent.reply.error.empty()) return failed(sent, write);
+        auto sent = exchange(method, req.dump(), timeout_sec, write);
+        if (!sent.reply.error.empty()) return failed(sent, write, method);
         auto parsed = parse_response(sent.reply.body, req["id"]);
         parsed.repeated = sent.repeated;
+        parsed.body = std::move(sent.reply.body);
         return parsed;
     }
 
@@ -173,11 +194,11 @@ public:
     RpcResult get_encrypted_balance(const std::string& addr,
                                     const std::string& sig_b64,
                                     const std::string& pub_b64) {
-        return call("octra_encryptedBalance", {addr, sig_b64, pub_b64}, 25);
+        return cipher_reply(call("octra_encryptedBalance", {addr, sig_b64, pub_b64}, 25), addr);
     }
 
     RpcResult get_encrypted_cipher(const std::string& addr) {
-        return call("octra_encryptedCipher", {addr});
+        return cipher_reply(call("octra_encryptedCipher", {addr}), addr);
     }
 
     RpcResult register_pvac_pubkey(const std::string& addr,
@@ -319,7 +340,7 @@ public:
             + "," + quote(method) + "," + params + "," + quote(addr) + "," + quote(pub)
             + "," + quote(sig) + ",false]}";
         const auto sent = exchange("octra_circleViewAuth", body, 600, false);
-        if (!sent.reply.error.empty()) return failed(sent, false);
+        if (!sent.reply.error.empty()) return failed(sent, false, "octra_circleViewAuth");
         return parse_response(sent.reply.body, id);
     }
 
@@ -681,7 +702,7 @@ public:
             + "," + nlohmann::json(method).dump() + "," + params + ","
             + nlohmann::json(caller).dump() + "]}";
         const auto sent = exchange("contract_call", body, 15, false);
-        if (!sent.reply.error.empty()) return failed(sent, false);
+        if (!sent.reply.error.empty()) return failed(sent, false, "contract_call");
         return parse_response(sent.reply.body, id);
     }
 
@@ -733,11 +754,12 @@ public:
         const bool same = std::all_of(methods.begin(), methods.end(),
             [&](const std::string& method) { return method == methods.front(); });
         const bool write = std::any_of(methods.begin(), methods.end(), rpc_write);
-        const auto response = exchange(same ? methods.front() : "batch", batch.dump(), timeout_sec, write).reply;
+        const auto name = same ? methods.front() : "batch";
+        const auto response = exchange(name, batch.dump(), timeout_sec, write).reply;
         JsonShape shape;
         if (!response.error.empty() || !nlohmann::json::sax_parse(response.body, &shape)) {
             for (auto& result : out) result.error = response.error.empty()
-                ? "invalid rpc response structure" : response.error;
+                ? "invalid rpc response structure" : reply_error(response, name);
             return out;
         }
         try {
@@ -767,10 +789,10 @@ public:
 private:
     static std::string error_message(const nlohmann::json& error) {
         if (!error.is_object()) return error.dump();
-        std::string message = error.value("message", "rpc error");
+        std::string message = error.value("message", error.value("error", "rpc error"));
         auto data = error.find("data");
-        if (data != error.end() && data->is_string()) {
-            std::string detail = data->get<std::string>();
+        if (data != error.end()) {
+            const std::string detail = data->is_string() ? data->get<std::string>() : data->dump();
             if (!detail.empty() && detail != message)
                 message += ": " + detail;
         }
@@ -791,7 +813,9 @@ private:
                 return {true, j["result"], "", true};
             const auto& error = j["error"];
             if (!error.is_object() || !error.contains("code") || !error["code"].is_number_integer()
-                || !error.contains("message") || !error["message"].is_string())
+                || (!error.contains("message") && !error.contains("error"))
+                || (error.contains("message") && !error["message"].is_string())
+                || (error.contains("error") && !error["error"].is_string()))
                 return {false, {}, "invalid rpc error"};
             if (error["code"].is_number_unsigned()
                 && error["code"].get<uint64_t>() > static_cast<uint64_t>(std::numeric_limits<int>::max()))

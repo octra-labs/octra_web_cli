@@ -16,9 +16,11 @@
 #include <sys/stat.h>
 #include <dirent.h>
 #endif
+#include <map>
 #include <set>
 #include "crypto_utils.hpp"
 #include "lib/json.hpp"
+#include "lib/known_networks.hpp"
 #include "lib/wallet_file.hpp"
 #include "lib/pin_guard.hpp"
 
@@ -36,6 +38,9 @@ struct Wallet {
     std::string priv_b64;
     std::string addr;
     std::string rpc_url;
+    std::string chain_id;
+    std::string signing_domain;
+    std::map<std::string, std::string> signing_domains;
     std::string explorer_url = "https://octrascan.io";
     std::string bridge_signer_url;
     uint8_t sk[64]{};
@@ -59,6 +64,28 @@ struct Wallet {
 
     ~Wallet() { clear_secrets(); }
 };
+
+inline void fill_network(Wallet& wallet) {
+    auto known = known_fields({wallet.rpc_url, wallet.chain_id, wallet.signing_domain});
+    wallet.rpc_url = std::move(known.rpc);
+    wallet.chain_id = std::move(known.chain);
+    wallet.signing_domain = std::move(known.domain);
+}
+
+inline void apply_rpc_url(Wallet& wallet, const std::string& rpc) {
+    if (rpc.empty() || rpc == wallet.rpc_url) return;
+    const auto known = known_fields({rpc, "", ""});
+    wallet.rpc_url = known.rpc;
+    if (known.chain.empty()) return;
+    wallet.chain_id = known.chain;
+    wallet.signing_domain = known.domain;
+}
+
+inline std::string remembered_domain(const Wallet& wallet, const std::string& chain) {
+    const auto saved = wallet.signing_domains.find(chain);
+    if (saved != wallet.signing_domains.end()) return saved->second;
+    return chain == wallet.chain_id ? wallet.signing_domain : "";
+}
 
 template<class Value> struct WalletWipe {
     Value& value;
@@ -173,7 +200,7 @@ inline void save_manifest(const std::vector<ManifestEntry>& entries) {
 
 inline std::string new_wallet_path(const std::string& address) {
     for (const auto& entry : load_manifest()) {
-        if (entry.addr == address) throw std::runtime_error("wallet already exists; explicit locked recovery required");
+        if (entry.addr == address) throw std::runtime_error("wallet already exists, explicit locked recovery required");
     }
     return wallet_path_for(address);
 }
@@ -253,6 +280,9 @@ inline void save_wallet_encrypted(const std::string& path,
     j["priv"] = w.priv_b64;
     j["addr"] = w.addr;
     j["rpc"] = w.rpc_url;
+    j["chain_id"] = w.chain_id;
+    j["signing_domain"] = w.signing_domain;
+    j["signing_domains"] = w.signing_domains;
     j["explorer"] = w.explorer_url;
     j["bridge_signer"] = w.bridge_signer_url;
     if (!w.master_seed_b64.empty()) {
@@ -294,11 +324,18 @@ inline Wallet load_wallet_encrypted(const std::string& path,
     Wallet w;
     w.priv_b64 = j.at("priv").get<std::string>();
     w.addr = j.at("addr").get<std::string>();
-    w.rpc_url = j.value("rpc", "https://devnet.octrascan.io/rpc");
+    w.rpc_url = j.value("rpc", "");
     if (w.rpc_url == "http://46.101.86.250:8080" || w.rpc_url == "http://46.101.86.250:8080/")
         w.rpc_url = "https://octra.network/rpc";
     if (w.rpc_url == "http://165.227.225.79:8080" || w.rpc_url == "http://165.227.225.79:8080/")
         w.rpc_url = "https://devnet.octrascan.io/rpc";
+    w.chain_id = j.value("chain_id", "");
+    w.signing_domain = j.value("signing_domain", "");
+    fill_network(w);
+    const auto domains = j.value("signing_domains", nlohmann::json::object());
+    if (domains.is_object())
+        for (const auto& saved : domains.items())
+            if (saved.value().is_string()) w.signing_domains[saved.key()] = saved.value().get<std::string>();
     w.explorer_url = j.value("explorer", "https://octrascan.io");
     w.bridge_signer_url = j.value("bridge_signer", "");
     w.master_seed_b64 = j.value("master_seed", "");
@@ -369,7 +406,7 @@ inline std::pair<Wallet, std::string> create_wallet(const std::string& path,
         throw std::runtime_error("derived address is invalid");
     w.priv_b64 = base64_encode(w.sk, 32);
     w.pub_b64 = base64_encode(w.pk, 32);
-    w.rpc_url = "https://devnet.octrascan.io/rpc";
+    fill_network(w);
     w.master_seed_b64 = base64_encode(seed.data(), 64);
     w.mnemonic = mnemonic;
     w.hd_index = 0;
@@ -389,9 +426,10 @@ inline Wallet load_wallet_legacy(const std::string& path) {
     f >> j;
     w.priv_b64 = j.at("priv").get<std::string>();
     w.addr = j.at("addr").get<std::string>();
-    w.rpc_url = j.value("rpc", "http://165.227.225.79:8080");
+    w.rpc_url = j.value("rpc", "");
     if (w.rpc_url == "http://165.227.225.79:8080" || w.rpc_url == "http://165.227.225.79:8080/")
         w.rpc_url = "https://devnet.octrascan.io/rpc";
+    fill_network(w);
     wallet_key(w, w.priv_b64, true);
     try_mlock(w.sk, 64);
     try_mlock(w.pk, 32);
@@ -433,7 +471,7 @@ inline Wallet wallet_from_mnemonic(const std::string& mnemonic, int hd_version =
         throw std::runtime_error("derived address is invalid");
     w.priv_b64 = base64_encode(w.sk, 32);
     w.pub_b64 = base64_encode(w.pk, 32);
-    w.rpc_url = "https://devnet.octrascan.io/rpc";
+    fill_network(w);
     w.master_seed_b64 = base64_encode(seed.data(), 64);
     w.mnemonic = mnemonic;
     w.hd_index = hd_index;
@@ -449,7 +487,7 @@ inline Wallet wallet_from_key(const std::string& text) {
     wallet_key(w, text, false);
     if (w.addr.size() != 47 || w.addr.substr(0, 3) != "oct")
         throw std::runtime_error("derived address is invalid");
-    w.rpc_url = "https://devnet.octrascan.io/rpc";
+    fill_network(w);
     try_mlock(w.sk, 64);
     try_mlock(w.pk, 32);
     return w;
@@ -470,12 +508,17 @@ inline Wallet import_wallet(const std::string& path, const std::string& text,
 }
 
 inline void save_settings(const std::string& path, Wallet& w,
-                           const std::string& new_rpc,
-                           const std::string& pin) {
+    const std::string& new_rpc,
+    const std::string& new_chain,
+    const std::string& new_domain,
+    const std::string& pin) {
     if (new_rpc == "http://46.101.86.250:8080" || new_rpc == "http://46.101.86.250:8080/")
         w.rpc_url = "https://octra.network/rpc";
     else
         w.rpc_url = new_rpc;
+    w.chain_id = new_chain;
+    w.signing_domain = new_domain;
+    w.signing_domains[new_chain] = new_domain;
     save_wallet_encrypted(path, w, pin, WalletWrite::replace);
 }
 
@@ -486,11 +529,14 @@ inline void change_pin(const std::string& path, Wallet& w,
 
 
 inline Wallet derive_hd_account(const std::string& master_seed_b64,
-                                 uint32_t index,
-                                 const std::string& rpc_url,
-                                 const std::string& explorer_url,
-                                 const std::string& pin,
-                                 int hd_version = 2) {
+    uint32_t index,
+    const std::string& rpc_url,
+    const std::string& explorer_url,
+    const std::string& pin,
+    int hd_version = 2,
+    const std::string& chain_id = "",
+    const std::string& signing_domain = "",
+    const std::map<std::string, std::string>& signing_domains = {}) {
     auto master_raw = base64_decode(master_seed_b64);
     if (master_raw.size() != 64)
         throw std::runtime_error("invalid master seed");
@@ -509,6 +555,10 @@ inline Wallet derive_hd_account(const std::string& master_seed_b64,
     w.priv_b64 = base64_encode(w.sk, 32);
     w.pub_b64 = base64_encode(w.pk, 32);
     w.rpc_url = rpc_url;
+    w.chain_id = chain_id;
+    w.signing_domain = signing_domain;
+    w.signing_domains = signing_domains;
+    fill_network(w);
     w.explorer_url = explorer_url;
     w.master_seed_b64 = master_seed_b64;
     w.hd_index = (int)index;

@@ -96,7 +96,7 @@ int run_deploy_command(
         if (!check->ready()) return fail(options, check->error());
     }
 
-    WalletSigner signer(*wallet_read.wallet);
+    WalletSigner signer(*wallet_read.wallet, primary);
     SystemRunTimer timer;
     return emit(
         options,

@@ -160,6 +160,10 @@ class TxJournal {
 
     Json record(const Json& input) const {
         auto row = own(input);
+        if (input.contains("wallet_entry")) {
+            need(input["wallet_entry"] == true && row["op_type"] == "key_switch", "journal wallet entry invalid");
+            row["wallet_entry"] = true;
+        }
         need(input.contains("status") && status_ok(input["status"]), "journal status invalid");
         row["status"] = input["status"];
         for (const auto* field : {"epoch", "block_height"}) {
@@ -646,8 +650,8 @@ public:
             && (!lookup.is_object() || !lookup.contains("from") || lookup["from"] == addr_),
             "journal migration nonce not used");
         row["status"] = "replaced";
-        row["submit_error"] = "account nonce used; original execution outcome unavailable; nonce = "
-            + std::to_string(nonce) + "; lookup = " + (ok ? lookup.at("status").get<std::string>() : "not_found");
+        row["submit_error"] = "account nonce used, original execution outcome unavailable, nonce = "
+            + std::to_string(nonce) + ", lookup = " + (ok ? lookup.at("status").get<std::string>() : "not_found");
         leveldb::WriteBatch batch;
         batch.Put(id, seal(id, row));
         write(batch);
@@ -665,9 +669,13 @@ public:
         for (const auto& prior : scan()) {
             if (!migration_pending(prior)) continue;
             if (retry_hash.empty() || prior.value("nonce", 0) != tx.nonce) return visible(prior, nullptr);
-            if (prior["hash"] == retry_hash) retry_found = true;
+            if (prior["hash"] == retry_hash) {
+                need(prior.value("wallet_entry", false) == (tx.message == "wallet_entry"), "wallet retry operation changed");
+                retry_found = true;
+            }
         }
         need(retry_hash.empty() || retry_found, "journal migration retry changed");
+        if (tx.message == "wallet_entry") row["wallet_entry"] = true;
         const auto id = row_key(row["hash"].get<std::string>());
         need(get(id).is_null(), "journal transaction already saved");
         need(count_ < std::numeric_limits<uint64_t>::max(), "journal count exhausted");

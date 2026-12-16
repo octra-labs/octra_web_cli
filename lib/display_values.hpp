@@ -48,6 +48,33 @@ inline std::string decimal_text(const nlohmann::json& value, size_t digits) {
     return text;
 }
 
+inline void transaction_terms(nlohmann::json& view, const nlohmann::json& source, const std::string& hash) {
+    if (!source.is_object() || !view.contains("status") || !source.contains("status")
+        || source["status"] != view["status"] || (!source.contains("tx_hash") && !source.contains("hash"))) return;
+    for (const auto* key : {"hash", "tx_hash"})
+        if (source.contains(key) && source[key] != hash) return;
+    if (view["status"] == "pending" && source.contains("stage_status")) {
+        for (const auto* state : {"ready", "waiting_price", "waiting_nonce", "waiting_preview", "nonce_used"})
+            if (source["stage_status"] == state) view["stage_status"] = state;
+    }
+    const auto raw = [&](const char* key) -> std::string {
+        if (!source.contains(key) || !source[key].is_string()) return "";
+        const auto& text = source[key].get_ref<const std::string&>();
+        if (text.empty() || (text.size() > 1 && text.front() == '0')
+            || text.find_first_not_of("0123456789") != std::string::npos) return "";
+        return text;
+    };
+    const auto ceiling = raw("max_fee");
+    const auto work = raw("vm_budget");
+    if (ceiling.empty() || work.empty() || source.contains("ou")) return;
+    view["max_fee"] = ceiling;
+    view["vm_budget"] = work;
+    if (view["status"] != "confirmed" && view["status"] != "rejected") return;
+    const auto paid = raw("fee_charged_raw");
+    if (!paid.empty() && (paid.size() < ceiling.size() || (paid.size() == ceiling.size() && paid <= ceiling)))
+        view["fee_charged_raw"] = paid;
+}
+
 inline nlohmann::json token_rows(const nlohmann::json& rows) {
     auto result = nlohmann::json::array();
     if (!rows.is_array()) return result;

@@ -44,6 +44,10 @@ public:
     virtual const std::string& address() const noexcept = 0;
     virtual const std::string& public_key_b64() const noexcept = 0;
     virtual bool sign(octra::Transaction& transaction) noexcept = 0;
+    virtual const std::string& error() const noexcept {
+        static const std::string none;
+        return none;
+    }
     virtual void clear() noexcept = 0;
 };
 

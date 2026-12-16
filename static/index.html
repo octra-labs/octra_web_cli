@@ -9,7 +9,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>octra_wallet</title>
-<link rel="stylesheet" href="style.css?v=14">
+<link rel="stylesheet" href="style.css?v=19">
 </head>
 <body>
 
@@ -85,7 +85,7 @@
         <input type="password" id="modal-pin-confirm" maxlength="64" placeholder="••••••••••••" autocomplete="new-password" passwordrules="minlength: 15;">
       </div>
       <div class="form-row" style="font-size:11px;color:#8C9DB6;line-height:1.4">
-        PIN must be at least 8 characters. 15 or more recommended; your password manager can generate a strong one.
+        PIN must be at least 8 characters. 15 or more recommended, your password manager can generate a strong one.
       </div>
       <div class="action-row">
         <button type="button" class="action-btn" data-action="modalFinishSetup">set PIN</button>
@@ -138,7 +138,7 @@
 
   <div class="view active" id="view-dashboard">
     <div class="stats-row">
-      <div class="stat-box"><div class="label">public balance</div><div class="value" id="st-balance">-</div><div class="label" id="st-account-status"></div></div>
+      <div class="stat-box"><div class="label">public balance</div><div class="value" id="st-balance">-</div><div class="label" id="st-balance-usd"></div><div class="label" id="st-account-status"></div></div>
       <div class="stat-box"><div class="label">encrypted balance <a class="ct-struct-link" id="ct-struct-link" href="cipher.html" target="_blank" rel="noopener" hidden>(ct struct)</a></div><div class="value" id="st-enc-balance">-</div><div class="label"><span id="st-encrypt-room">encrypt before refresh: checking</span> <a href="#" id="btn-key-switch" style="display:none" data-action="doKeySwitch" data-prevent="1">(refresh)</a></div></div>
       <div class="stat-box"><div class="label">nonce</div><div class="value" id="st-nonce">-</div></div>
       <div class="stat-box"><div class="label" title="Only your outgoing transactions waiting at the selected RPC node">staging (yours)</div><div class="value" id="st-staging">-</div><div class="label" id="st-wallet-work"></div></div>
@@ -362,9 +362,9 @@
           <div id="ct-compile-result"></div>
 
           <div class="ide-bottom-tabs">
-            <button class="ide-bottom-tab active" data-panel="abi" data-action="switchBottomTab" data-arg="abi">ABI</button>
+            <button class="ide-bottom-tab active" data-panel="abi" data-action="switchBottomTab" data-arg="abi">ABI (node output)</button>
             <button class="ide-bottom-tab" data-panel="verify" data-action="switchBottomTab" data-arg="verify">Verify</button>
-            <button class="ide-bottom-tab" data-panel="disasm" data-action="switchBottomTab" data-arg="disasm">Assembly</button>
+            <button class="ide-bottom-tab" data-panel="disasm" data-action="switchBottomTab" data-arg="disasm">Assembly (node output)</button>
             <button class="ide-bottom-tab" data-panel="console" data-action="switchBottomTab" data-arg="console">Console</button>
             <button class="ide-bottom-tab" data-panel="storage" data-action="switchBottomTab" data-arg="storage">Storage</button>
           </div>
@@ -381,7 +381,9 @@
             <div id="ct-console-output" class="console-output"></div>
           </div>
           <div id="ct-storage-display" class="ide-bottom-panel" style="display:none">
-            <div id="ct-storage-output" class="console-output" style="font-family:monospace;font-size:12px"><div class="panel-empty">deploy a program to view storage</div></div>
+            <div class="storage-bar"><div class="form-row"><label>program address</label><input type="text" id="ct-storage-addr" placeholder="oct..." spellcheck="false" autocomplete="off"></div><button class="action-btn" id="ct-storage-load" type="button">load storage</button><div class="form-row"><label>storage key</label><input type="text" id="ct-storage-key" placeholder="read a key by name" spellcheck="false" autocomplete="off"></div><button class="action-btn" id="ct-storage-read" type="button">read key</button></div>
+            <div id="ct-storage-status" class="storage-status" role="status"></div>
+            <div id="ct-storage-output" class="console-output storage-output"><div class="panel-empty">enter a program address or deploy a program, then load storage</div></div>
           </div>
         </div>
 
@@ -461,12 +463,12 @@
     <div class="section-title">program info</div>
     <div class="form-area">
       <div class="form-row">
-        <label>program address</label>
-        <input type="text" id="ct-info-addr" placeholder="oct...">
+        <label>program address or tx hash</label>
+        <input type="text" id="ct-info-addr" placeholder="oct... or 64-character tx hash">
       </div>
       <div class="action-row">
         <button class="action-btn" data-action="doContractInfo">lookup</button>
-        <button class="action-btn" data-action="doContractReceipt">last receipt</button>
+        <button class="action-btn" data-action="doContractReceipt">receipt by tx hash</button>
       </div>
       <div id="ct-info-result"></div>
     </div>
@@ -512,11 +514,20 @@
     <div class="form-area">
       <div class="form-row">
         <label>rpc url</label>
-        <input type="text" id="settings-rpc" placeholder="http://165.227.225.79:8080">
+        <input type="text" id="settings-rpc" placeholder="https://octra.network/rpc">
       </div>
       <div class="form-row">
+        <label>chain id</label>
+        <input type="text" id="settings-chain" placeholder="octra-mainnet">
+      </div>
+      <div class="form-row" id="settings-domain-row" style="display:none">
+        <label>signing domain</label>
+        <input type="text" id="settings-domain" placeholder="same as chain id">
+      </div>
+      <button class="action-btn" id="settings-domain-show" data-action="showSigningDomain">set signing domain</button>
+      <div class="form-row">
         <label>explorer url</label>
-        <input type="text" id="settings-explorer" placeholder="https://devnet.octrascan.io">
+        <input type="text" id="settings-explorer" placeholder="https://octrascan.io">
       </div>
       <div class="form-row">
         <label>relayer url</label>
@@ -530,18 +541,15 @@
     <div class="section-title">api key</div>
     <div class="form-area">
       <p>for local tools and automation, you can use an API key (keep it private), protected operations require a PIN in any case. this key expires after 8 hours. locking or changing wallets invalidates it. switching networks keeps existing keys valid.</p>
-      <div class="form-row" id="api-key-row" style="display:none">
-        <label for="api-key-value">api key</label>
-        <input type="text" id="api-key-value" readonly autocomplete="off" spellcheck="false">
-      </div>
-      <details>
-        <summary>use in scripts</summary>
-        <p>send the key in the HTTP header <strong><em><code>Authorization: Bearer &lt;api key&gt;</code></em></strong>. bearer means the request carries the key, keep it private. when opened through the launch link, the operator key lasts until WebCLI exits.</p>
-      </details>
+      <div class="note-box script-note">send the key in the HTTP header <strong><em><code>Authorization: Bearer &lt;api key&gt;</code></em></strong>. bearer means the request carries the key, keep it private. when opened through the launch link, the operator key lasts until WebCLI exits.</div>
       <div class="action-row">
         <button class="action-btn" id="api-key-show" data-action="showApiKey">show</button>
         <button class="action-btn" id="api-key-copy" data-action="copyApiKey" disabled>copy</button>
         <button class="action-btn" data-action="resetApiKey">hide</button>
+      </div>
+      <div class="form-row" id="api-key-row" style="display:none">
+        <label for="api-key-value">api key</label>
+        <input type="text" id="api-key-value" readonly autocomplete="off" spellcheck="false">
       </div>
       <div id="api-key-result" role="status"></div>
     </div>
@@ -568,7 +576,7 @@
         <input type="password" id="pin-confirm-new" maxlength="64" placeholder="••••••••••••" autocomplete="new-password" passwordrules="minlength: 15;">
       </div>
       <div class="form-row" style="font-size:11px;color:#8C9DB6;line-height:1.4">
-        new PIN must be at least 8 characters. 15 or more recommended; your password manager can generate a strong one.
+        new PIN must be at least 8 characters. 15 or more recommended, your password manager can generate a strong one.
       </div>
       <div class="action-row">
         <button type="button" class="action-btn" data-action="doChangePin">change PIN</button>
@@ -586,10 +594,12 @@
 
 </div>
 
-<div class="footer">octra_wallet | 2026 | ver. - 0.06.03-alpha</div>
+<div class="footer">octra_wallet | 2026 | ver. - 0.07.00-alpha</div>
 
 </div>
-<script src="wallet.js?v=55"></script>
+<script src="call_estimate.js"></script>
+<script src="storage_panel.js?v=3"></script>
+<script src="wallet.js?v=58"></script>
 </body>
 
 </html>

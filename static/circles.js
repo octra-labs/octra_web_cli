@@ -83,7 +83,35 @@ const h256Hex = async (tag, parts) => hexOfBytes(await h256Raw(tag, parts))
 const resourceKeyOfPath = (circleId, assetPath) => h256Hex('octra:circle_resource_key:v1', [utf8Bytes(circleId), utf8Bytes(assetPath)])
 const resourceKeyOfSlotRef = (circleId, slotRef) => h256Hex('octra:circle_resource_key:slot:v1', [utf8Bytes(circleId), utf8Bytes(slotRef)])
 
-const buildCircleDeployPayload = () => CircleBridgePolicy.deployPayload('sealed')
+const syncCircleDeployModes = () => {
+  const privacy = $('deploy-privacy-class')
+  const resources = $('deploy-resource-mode')
+  const note = $('deploy-resource-note')
+  if (!privacy || !resources) return
+  const privateClass = ['scoped', 'circle'].includes(privacy.value)
+  resources.value = CircleBridgePolicy.deployResourceMode(privacy.value, resources.value)
+  Array.from(resources.options).forEach(option => {
+    option.hidden = privateClass && option.value === 'public_resources'
+  })
+  if (note) {
+    note.hidden = !privateClass
+    note.textContent = privateClass ? 'scoped and circle classes require sealed_read resources' : ''
+  }
+  markCircleOptions('deploy-privacy-options', privacy.value, [])
+  markCircleOptions('deploy-resource-options', resources.value, privateClass ? ['public_resources'] : [])
+}
+
+const markCircleOptions = (listId, value, off) => {
+  document.querySelectorAll('#' + listId + ' li').forEach(item => {
+    item.classList.toggle('is-current', item.dataset.value === value)
+    item.classList.toggle('is-off', off.includes(item.dataset.value))
+  })
+}
+
+const buildCircleDeployPayload = () => CircleBridgePolicy.deployPayload(
+  $('deploy-privacy-class')?.value || 'public',
+  $('deploy-resource-mode')?.value || 'public_resources'
+)
 
 const isTextContent = (contentType) => (
   contentType.startsWith('text/')
@@ -155,7 +183,7 @@ const setStatus = (nodeId, text, bad) => {
     return
   }
   element.textContent = text
-  element.style.color = bad ? '#3B567F' : '#516E9A'
+  element.dataset.state = bad ? 'error' : 'ok'
 }
 
 const previewInlineHost = () => $('preview-inline-host')
@@ -321,8 +349,8 @@ const circlePin = (title, message, secret = true) => queueCircleDialog(() => new
   confirmButton.className = 'modal-btn modal-btn-primary'
   input.type = secret ? 'password' : 'text'
   input.autocomplete = 'off'
-  if (!secret) input.placeholder = '0'
-  input.className = 'input-field'
+  input.placeholder = secret ? 'PIN' : '0'
+  input.className = 'input-field modal-input'
 
   titleNode.textContent = title
   const paramsStart = message.indexOf('\nparams: ')
@@ -413,7 +441,10 @@ const fetchJson = async (url, options = {}) => {
   const text = await response.text()
   const json = text ? JSON.parse(text) : {}
   if (!response.ok) {
-    throw new Error(json.error || 'request failed')
+    const error = new Error(json.error || 'request failed')
+    error.status = response.status
+    if (json.call_estimate) error.callEstimate = json.call_estimate
+    throw error
   }
   return json
 }
@@ -686,12 +717,27 @@ const ensureBridgeGrant = async (method) => {
 const bridgeFetchJson = fetchJson
 const programInteractions = new WeakSet()
 
+const bridgeDeployFee = (quote, deploy) => {
+  const minimum = String(quote?.minimum ?? '')
+  if (!/^[1-9][0-9]*$/.test(minimum)) throw new Error('the network fee for deploy_circle is unavailable')
+  if (!deploy.code_b64) return minimum
+  if (deploy.runtime === 'octb') throw new Error('cannot price the compiled program: circle.deploy carries no AML source')
+  return CircleProgramFee.wasm(BigInt(minimum), deploy.code_b64).ou.toString()
+}
+
 const bridgeExecute = async (method, incoming = {}) => {
-  const payload = JSON.parse(JSON.stringify(incoming, (_, value) => {
+  if (!incoming || typeof incoming !== 'object' || Array.isArray(incoming)) {
+    throw new Error('bridge payload must be an object')
+  }
+  const payloadText = JSON.stringify(incoming, (_, value) => {
     if (typeof value === 'number' && !Number.isSafeInteger(value))
       throw new Error('program numbers must be exact safe integers')
     return value
-  }))
+  })
+  if (payloadText.length > bridgePayloadLimit(method)) {
+    throw new Error('bridge payload exceeds limit')
+  }
+  const payload = JSON.parse(payloadText)
   const context = activeBridgeContext
   const target = context?.circle_id
   const checkContext = () => {
@@ -760,20 +806,31 @@ const bridgeExecute = async (method, incoming = {}) => {
       'object.transition.apply': 'apply_object_transition_native'
     }[method]
     if (nativeMethod) {
-      const terms = CircleBridgePolicy.callTerms(circleId, payload, '0', nativeMethod)
+      const quote = await fetchJson('/api/fee?op=circle_call')
+      const base = CircleBridgePolicy.callTerms(circleId, payload, '0', nativeMethod, quote?.minimum ?? null)
+      const params = base.body.params_raw ?? JSON.stringify(base.body.params ?? [])
+      const query = 'work=1&circle_id=' + encodeURIComponent(circleId)
+        + '&method=' + encodeURIComponent(base.body.method)
+        + '&params=' + encodeURIComponent(params) + '&amount=0'
+      const info = await fetchJson('/api/circle/info?' + query)
+      const estimate = CallEstimate.inspect(info.call_estimate, true)
+      const priced = payload.ou || payload.fee ? payload : {...payload, ou: estimate.ou_needed}
+      const terms = CircleBridgePolicy.callTerms(circleId, priced, '0', nativeMethod, quote?.minimum ?? null)
+      const work = CallEstimate.terms(estimate, terms.body.ou)
       const session = await callSession()
-      const pin = await circlePin('confirm circle write', `from: ${session.expected_wallet}\n${terms.text}`)
+      const pin = await circlePin('confirm circle write', `from: ${session.expected_wallet}\n${terms.text}${work}`)
       if (!pin) throw new Error(`${method} cancelled`)
       checkContext()
-      return postJson(path, {...terms.body, ...session, pin})
+      return postJson(path, {...CallEstimate.attach(terms.body, estimate), ...session, pin})
     }
     const baseFee = payload.ciphertext_b64 ? String(circleAssetFeeOfCiphertextB64(payload.ciphertext_b64))
       : method === 'outbox.open' || method === 'ingress.commit' ? '3000'
       : method === 'relay.claim' || method === 'relay.cancel' ? '3000' : '1000'
     const fee = payload.ou || payload.fee || baseFee
+    const fields = bridgeWriteFields(payload).map(line => line + '\n').join('')
     const pin = await circlePin(
       'confirm circle write',
-      `method: ${method}\ncircle: ${circleId}\n${CircleBridgePolicy.paymentTerms(fee, '0', 1, baseFee)}`)
+      `method: ${method}\ncircle: ${circleId}\n${fields}${CircleBridgePolicy.paymentTerms(fee, '0', 1, baseFee)}`)
     if (!pin) {
       throw new Error(`${method} cancelled`)
     }
@@ -802,7 +859,7 @@ const bridgeExecute = async (method, incoming = {}) => {
     if (
       !asset
       || asset.circle_id !== bridgeCircleId
-      || asset.canonical_path !== path
+      || asset.asset_path !== path
       || !contentType
       || typeof asset.body_b64 !== 'string'
       || asset.body_b64.length > 4 * Math.ceil((1024 * 1024) / 3)
@@ -832,13 +889,14 @@ const bridgeExecute = async (method, incoming = {}) => {
   if (method === 'circle.deploy') {
     const profile = payload.profile || 'public'
     const deployPayload = CircleBridgePolicy.deployPayload(profile)
-    const pin = await circlePin('confirm circle deploy', `enter PIN to create a new ${profile} circle\n${CircleBridgePolicy.paymentTerms('200000', '0', 1, '200000')}`)
+    const fee = bridgeDeployFee(await fetchJson('/api/fee?op=deploy_circle'), deployPayload)
+    const pin = await circlePin('confirm circle deploy', `enter PIN to create a new ${profile} circle\n${CircleBridgePolicy.paymentTerms(fee, '0', 1, fee)}`)
     if (!pin) {
       throw new Error('circle deploy cancelled')
     }
     const result = await postJson('/api/circle/deploy', {
       ...deployPayload,
-      ou: '200000',
+      ou: fee,
       pin
     })
     if (!result || !CircleBridgePolicy.validCircleId(result.circle_id)) {
@@ -853,6 +911,9 @@ const bridgeExecute = async (method, incoming = {}) => {
       createdCircleIdsForBridge(),
       payload,
       circleAssetMaxB64Bytes)
+    if (bridgePromptUnsafe(prepared.path)) {
+      throw new Error('circle.asset_plain path invalid')
+    }
     const plan = await CircleAssetChunks.plan(prepared, {
       decode: base64ToBytes,
       encode: bytesToBase64,
@@ -900,8 +961,9 @@ const bridgeExecute = async (method, incoming = {}) => {
     const prepared = CircleBridgePolicy.prepareComputeRequest(
       payload,
       64 * 1024)
+    const computeCircleId = requireBridgeCircleId()
     const pin = await circlePin('confirm compute terms',
-      `price = ${prepared.unit_price} atomic OCT per fuel unit; cap = ${prepared.fee_cap} atomic OCT. This signs a quote, not a payment. Enter PIN to continue.`)
+      `circle: ${computeCircleId}\nmethod: ${prepared.method_name}\nprice = ${prepared.unit_price} atomic OCT per fuel unit, cap = ${prepared.fee_cap} atomic OCT. This signs a quote, not a payment. Enter PIN to continue.`)
     if (!pin) throw new Error('compute request cancelled')
     return postJson('/api/circle/compute', {
       ...prepared,
@@ -920,20 +982,39 @@ const bridgeExecute = async (method, incoming = {}) => {
   }
   if (method === 'program.call') {
     const effectiveCircleId = requireBridgeCircleId()
-    const preview = CircleBridgePolicy.callTerms(effectiveCircleId, payload, '0')
+    const quote = await fetchJson('/api/fee?op=circle_call')
+    const minimum = quote?.minimum ?? null
+    const preview = CircleBridgePolicy.callTerms(effectiveCircleId, payload, '0', '', minimum)
     const session = await callSession()
     const amount = await circlePin('program call amount',
       `from: ${session.expected_wallet}\n${preview.text}\nEnter the OCT amount yourself. Enter 0 for no transfer. The circle cannot choose this amount.`, false)
     if (!amount) throw new Error('program call cancelled')
     checkContext()
-    const terms = CircleBridgePolicy.callTerms(effectiveCircleId, payload, amount)
-    const pin = await circlePin('confirm program call', `from: ${session.expected_wallet}\n${terms.text}`)
-    if (!pin) {
-      throw new Error('program call cancelled')
+    const submit = async round => {
+      const base = CircleBridgePolicy.callTerms(effectiveCircleId, payload, amount, '', minimum)
+      const params = base.body.params_raw ?? JSON.stringify(base.body.params ?? [])
+      const query = 'work=1&circle_id=' + encodeURIComponent(effectiveCircleId)
+        + '&method=' + encodeURIComponent(base.body.method)
+        + '&params=' + encodeURIComponent(params) + '&amount=' + encodeURIComponent(base.body.amount)
+      const info = await fetchJson('/api/circle/info?' + query)
+      const estimate = CallEstimate.inspect(info.call_estimate, true)
+      const priced = payload.ou || payload.fee ? payload : {...payload, ou: estimate.ou_needed}
+      const terms = CircleBridgePolicy.callTerms(effectiveCircleId, priced, amount, '', minimum)
+      const work = CallEstimate.terms(estimate, terms.body.ou)
+      const pin = await circlePin('confirm program call',
+        `from: ${session.expected_wallet}\n${terms.text}${work}`)
+      if (!pin) {
+        throw new Error('program call cancelled')
+      }
+      checkContext()
+      const nextPayload = {...CallEstimate.attach({...terms.body}, estimate), ...session, pin}
+      return postJson('/api/program/call', nextPayload).catch(error => {
+        if (error.status !== 409 || !error.callEstimate || round >= 2) throw error
+        checkContext()
+        return submit(round + 1)
+      })
     }
-    checkContext()
-    const nextPayload = { ...terms.body, ...session, pin }
-    return await postJson('/api/program/call', nextPayload)
+    return submit(0)
   }
   if (method === 'program.storage') {
     if (!payload.key) {
@@ -1213,6 +1294,9 @@ const bridgeExecute = async (method, incoming = {}) => {
     if (Object.hasOwn(payload, 'message')) throw new Error('wallet.send message is not supported')
     const session = await callSession()
     const to = String(payload.to || '')
+    if (!CircleBridgePolicy.validCircleId(to)) {
+      throw new Error('wallet.send recipient must be an octra address')
+    }
     const amount = String(payload.amount || '')
     const rawAmount = CircleBridgePolicy.callAmount(amount)
     const referenceFee = BigInt(rawAmount) < 1000000000n ? '10000' : '30000'
@@ -1236,7 +1320,7 @@ const bridgeExecute = async (method, incoming = {}) => {
     const proof = result.policy?.encrypt_proof || 'bound_zero_v1'
     const receipt = ['zero_receipt_v1', 'bound_zero_receipt_v1', 'range_receipt_v1'].includes(proof)
     const pin = receipt ? await circlePin('confirm FHE encryption receipt',
-      `circle: ${effectiveCircleId}\nvalue: ${payload.value}\nproof: ${proof}\nEnter PIN to sign the encryption receipt.`) : ''
+      `circle: ${effectiveCircleId}\nvalue: ${bridgePromptText(String(payload.value))}\nproof: ${bridgePromptText(String(proof))}\nEnter PIN to sign the encryption receipt.`) : ''
     if (receipt && !pin) throw new Error('FHE encryption cancelled')
     return postJson('/api/circle/fhe/encrypt', {...payload, pin, circle_id: effectiveCircleId})
   }
@@ -1298,22 +1382,58 @@ const bridgeExecute = async (method, incoming = {}) => {
   throw new Error(`unsupported bridge method: ${method}`)
 }
 
+const bridgePromptPattern = /[\u0000-\u001f\u007f-\u009f\u200e\u200f\u2028-\u202e\u2066-\u2069]/
+
+const bridgePromptUnsafe = (text) => bridgePromptPattern.test(text)
+
+const bridgePromptText = (text) => text.replace(new RegExp(bridgePromptPattern.source, 'g'),
+  (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`)
+
+const bridgeWriteValue = (value) => {
+  const text = typeof value === 'string' ? value : JSON.stringify(value)
+  if (text === undefined) return 'none'
+  return text.length > 160 ? `${bridgePromptText(text.slice(0, 96))}... (${text.length} characters)` : bridgePromptText(text)
+}
+
+const bridgeWriteFields = (payload) => {
+  const shown = Object.entries(payload).filter(([key]) => !['ou', 'fee', 'pin', 'circle_id'].includes(key))
+  const lines = shown.slice(0, 12).map(([key, value]) => `${bridgePromptText(key)}: ${bridgeWriteValue(value)}`)
+  return shown.length > 12 ? [...lines, `and ${shown.length - 12} more fields`] : lines
+}
+
+const bridgePayloadLimit = (method) => (method === 'circle.asset_plain' || method.endsWith('.put')
+  ? circleAssetMaxB64Bytes + 1048576
+  : 8 * 1048576 + 65536)
+
+const bridgeRequestLimit = 16
+const bridgeLoad = new WeakMap()
+
 const bridgeResultOf = async (method, incoming = {}) => {
+  if (typeof method !== 'string' || !method || method.length > 128) {
+    throw new Error('bridge method invalid')
+  }
   const context = activeBridgeContext
   const interactive = ['program.call', 'wallet.send', 'fhe.encrypt', 'circle.deploy', 'compute.request',
     'circle.asset_plain', 'outbox.open', 'ingress.commit', 'relay.claim', 'relay.cancel',
     'object.policy.define', 'object.bind', 'object.member.attach', 'object.member.detach',
     'object.transition.apply', 'key.grant', 'key.extend', 'key.revoke', 'key.erase'].includes(method)
     || method.endsWith('.put')
-  if (!interactive || !context) return bridgeExecute(method, incoming)
-  if (programInteractions.has(context)) throw new Error('wallet approval already active')
-  programInteractions.add(context)
-  try { return await bridgeExecute(method, incoming) }
-  finally { programInteractions.delete(context) }
+  const running = context ? bridgeLoad.get(context) || 0 : 0
+  if (running >= bridgeRequestLimit) throw new Error('bridge request capacity reached')
+  if (context) bridgeLoad.set(context, running + 1)
+  try {
+    if (!interactive || !context) return await bridgeExecute(method, incoming)
+    if (programInteractions.has(context)) throw new Error('wallet approval already active')
+    programInteractions.add(context)
+    try { return await bridgeExecute(method, incoming) }
+    finally { programInteractions.delete(context) }
+  } finally {
+    if (context) bridgeLoad.set(context, bridgeLoad.get(context) - 1)
+  }
 }
 
 window.addEventListener('message', async (event) => {
-  if (!activeBridgeWindow || event.source !== activeBridgeWindow) {
+  if (!activeBridgeWindow || event.source !== activeBridgeWindow || event.origin !== 'null') {
     return
   }
   const data = event.data
@@ -1324,7 +1444,10 @@ window.addEventListener('message', async (event) => {
     return
   }
   if (data.type === 'octra.circle.navigate') {
-    const target = parseCircleTarget(data.uri || '', '/index.html')
+    if (typeof data.uri !== 'string' || data.uri.length > 2048) {
+      return
+    }
+    const target = parseCircleTarget(data.uri, '/index.html')
     if (!target.circleId) {
       return
     }
@@ -1332,7 +1455,7 @@ window.addEventListener('message', async (event) => {
     await loadCircle()
     return
   }
-  if (data.type !== 'octra.circle.bridge.request' || !data.id || !data.method) {
+  if (data.type !== 'octra.circle.bridge.request' || typeof data.id !== 'string' || !/^[A-Za-z0-9_.:-]{1,64}$/.test(data.id) || !data.method) {
     return
   }
   try {
@@ -1391,13 +1514,13 @@ const sealedDigestSalt = (circleId, keyId) => JSON.stringify([
   'octra:circle:sealed_digest', sealedText(circleId), sealedText(keyId)
 ]).replace(/\u007f/g, '\\u007f')
 
-const deriveReadKey = async (circleId, keyId, passphrase) => {
+const deriveReadKey = async (circleId, keyId, passphrase, cache = keyCache) => {
   sealedText(circleId)
   sealedText(keyId)
   sealedText(passphrase)
   const cacheKey = JSON.stringify(['read', circleId, keyId, passphrase])
-  if (!keyCache.has(cacheKey)) {
-    keyCache.set(cacheKey, (async () => {
+  if (!cache.has(cacheKey)) {
+    cache.set(cacheKey, (async () => {
       const material = await crypto.subtle.importKey('raw', utf8Bytes(passphrase), 'PBKDF2', false, ['deriveKey'])
       const salt = utf8Bytes(`octra:circle:sealed_read:v1:${circleId}:${keyId}`)
       return crypto.subtle.deriveKey(
@@ -1409,14 +1532,14 @@ const deriveReadKey = async (circleId, keyId, passphrase) => {
       )
     })())
   }
-  return keyCache.get(cacheKey)
+  return cache.get(cacheKey)
 }
 
-const sealedDigestForSalt = async (salt, passphrase, plaintext) => {
+const sealedDigestForSalt = async (salt, passphrase, plaintext, cache = keyCache) => {
   sealedText(passphrase)
   const cacheKey = JSON.stringify(['digest', salt, passphrase])
-  if (!keyCache.has(cacheKey)) {
-    keyCache.set(cacheKey, (async () => {
+  if (!cache.has(cacheKey)) {
+    cache.set(cacheKey, (async () => {
       const material = await crypto.subtle.importKey('raw', utf8Bytes(passphrase), 'PBKDF2', false, ['deriveKey'])
       return crypto.subtle.deriveKey(
         {name: 'PBKDF2', salt: utf8Bytes(salt), iterations: 120000, hash: 'SHA-256'},
@@ -1427,20 +1550,20 @@ const sealedDigestForSalt = async (salt, passphrase, plaintext) => {
       )
     })())
   }
-  const key = await keyCache.get(cacheKey)
+  const key = await cache.get(cacheKey)
   const digest = new Uint8Array(await crypto.subtle.sign('HMAC', key, plaintext))
   return Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('')
 }
 
-const sealedDigest = (circleId, keyId, passphrase, plaintext) => sealedDigestForSalt(
-  sealedDigestSalt(circleId, keyId), passphrase, plaintext
+const sealedDigest = (circleId, keyId, passphrase, plaintext, cache = keyCache) => sealedDigestForSalt(
+  sealedDigestSalt(circleId, keyId), passphrase, plaintext, cache
 )
 
-const encryptSealedBytes = async (circleId, keyId, passphrase, plaintextBytes, paddingClass, digestMode = 'keyed') => {
+const encryptSealedBytes = async (circleId, keyId, passphrase, plaintextBytes, paddingClass, digestMode = 'keyed', cache = keyCache) => {
   if (digestMode !== 'compatible' && digestMode !== 'keyed') {
     throw new Error('invalid sealed digest mode')
   }
-  const key = await deriveReadKey(circleId, keyId, passphrase)
+  const key = await deriveReadKey(circleId, keyId, passphrase, cache)
   const nonce = randomBytes(12)
   const frame = paddedFrame(plaintextBytes, paddingClass)
   const cipherBuffer = await crypto.subtle.encrypt({name: 'AES-GCM', iv: nonce}, key, frame)
@@ -1448,7 +1571,7 @@ const encryptSealedBytes = async (circleId, keyId, passphrase, plaintextBytes, p
   return {
     ciphertext_b64: bytesToBase64(envelope),
     plaintext_hash: digestMode === 'keyed'
-      ? await sealedDigest(circleId, keyId, passphrase, plaintextBytes)
+      ? await sealedDigest(circleId, keyId, passphrase, plaintextBytes, cache)
       : await sha256Hex(plaintextBytes)
   }
 }
@@ -1506,7 +1629,7 @@ const loadPublicMaterializedAsset = async (circleId, path) => {
   if (
     !asset
     || asset.circle_id !== circleId
-    || asset.canonical_path !== normalizedPath
+    || asset.asset_path !== normalizedPath
     || !contentType
     || typeof asset.body_b64 !== 'string'
     || asset.body_b64.length > 4 * Math.ceil(maxBytes / 3)
@@ -1540,7 +1663,7 @@ const loadSealedAsset = async (circleId, path, passphrase, versionToken = '') =>
       const bytes = await decryptSealedBytes(circleId, asset, passphrase)
       return {
         ...asset,
-        canonical_path: asset.canonical_path || normalizedPath,
+        asset_path: asset.asset_path || normalizedPath,
         bytes,
         text: isTextContent(asset.content_type) ? bytesToText(bytes) : ''
       }
@@ -2185,7 +2308,7 @@ const materializePublicHtml = async (circleId, htmlPath, htmlText, bridgeToken) 
 const renderPublicAsset = async (asset, info) => {
   clearBridgeContext()
   setPreviewExpandAvailable(true)
-  $('preview-head').textContent = `oct://${asset.circle_id}${asset.canonical_path} | ${asset.content_type} | ${asset.size_bytes} bytes`
+  $('preview-head').textContent = `oct://${asset.circle_id}${asset.asset_path} | ${asset.content_type} | ${asset.size_bytes} bytes`
   const body = $('preview-body')
   body.innerHTML = ''
   if (asset.content_type.startsWith('text/html')) {
@@ -2200,14 +2323,14 @@ const renderPublicAsset = async (asset, info) => {
     })
     const materialized = await materializePublicHtml(
       asset.circle_id,
-      asset.canonical_path,
+      asset.asset_path,
       bytesToText(base64ToBytes(asset.body_b64)),
       bridgeToken)
     frame.srcdoc = materialized.html
     activeBridgeContext = {
       circle_id: asset.circle_id,
-      path: asset.canonical_path,
-      uri: circleUriOf(asset.circle_id, asset.canonical_path),
+      path: asset.asset_path,
+      uri: circleUriOf(asset.circle_id, asset.asset_path),
       privacy_class: info.privacy_class,
       browser_mode: info.browser_mode,
       resource_mode: info.resource_mode,
@@ -2222,15 +2345,15 @@ const renderPublicAsset = async (asset, info) => {
     const frame = document.createElement('iframe')
     frame.className = 'circle-preview-frame'
     frame.referrerPolicy = 'no-referrer'
-    frame.title = asset.canonical_path
-    frame.src = circleResourceUrl(asset.circle_id, asset.canonical_path)
+    frame.title = asset.asset_path
+    frame.src = circleResourceUrl(asset.circle_id, asset.asset_path)
     body.appendChild(frame)
     return
   }
   if (asset.content_type.startsWith('image/')) {
     const img = document.createElement('img')
     img.className = 'circle-preview-image'
-    img.src = circleResourceUrl(asset.circle_id, asset.canonical_path)
+    img.src = circleResourceUrl(asset.circle_id, asset.asset_path)
     body.appendChild(img)
     return
   }
@@ -2245,7 +2368,7 @@ const renderSealedAsset = async (circleId, path, info, passphrase) => {
   const versionToken = info.assets_root || info.stable_root || ''
   const asset = await loadSealedAsset(circleId, path, passphrase, versionToken)
   setPreviewExpandAvailable(true)
-  $('preview-head').textContent = `oct://${circleId}${asset.canonical_path} | sealed_read | ${asset.content_type} | key_id = ${asset.key_id || 'none'}`
+  $('preview-head').textContent = `oct://${circleId}${asset.asset_path} | sealed_read | ${asset.content_type} | key_id = ${asset.key_id || 'none'}`
   const body = $('preview-body')
   body.innerHTML = ''
   if (asset.content_type.startsWith('text/html')) {
@@ -2259,12 +2382,12 @@ const renderSealedAsset = async (circleId, path, info, passphrase) => {
         activeBridgeWindow = frame.contentWindow
       }
     })
-    const materialized = await materializeSealedHtml(circleId, asset.canonical_path, asset.text, passphrase, bridgeToken, versionToken)
+    const materialized = await materializeSealedHtml(circleId, asset.asset_path, asset.text, passphrase, bridgeToken, versionToken)
     frame.srcdoc = materialized.html
     activeBridgeContext = {
       circle_id: circleId,
-      path: asset.canonical_path,
-      uri: circleUriOf(circleId, asset.canonical_path),
+      path: asset.asset_path,
+      uri: circleUriOf(circleId, asset.asset_path),
       privacy_class: info.privacy_class,
       browser_mode: info.browser_mode,
       resource_mode: info.resource_mode,
@@ -2320,7 +2443,7 @@ const loadCircle = async () => {
     } else {
       const asset = await loadPlainAsset(circleId, path)
       await renderPublicAsset(asset, info)
-      setStatus('status', `loaded oct://${circleId}${asset.canonical_path}`, false)
+      setStatus('status', `loaded oct://${circleId}${asset.asset_path}`, false)
     }
     $('circle-preview').hidden = false
     const next = new URL(window.location.href)
@@ -2338,18 +2461,23 @@ const loadCircle = async () => {
   }
 }
 
-const deploySealedCircle = async () => {
+const deployCircle = async () => {
   setStatus('deploy-status', 'preparing deploy...', false)
   try {
     const payload = buildCircleDeployPayload()
+    setStatus('deploy-status', 'preparing the program...', false)
+    const program = await CircleProgram.forDeploy()
     const session = await fetchJson('/api/wallet/session')
-    const pin = await circlePin('confirm circle deploy', 'enter PIN to create a new sealed circle\n' + CircleBridgePolicy.paymentTerms('200000', '0', 1, '200000'))
+    const summary = program.facts.map(([label, value]) => label + ': ' + value).join('\n')
+    const pin = await circlePin('confirm circle deploy', `enter PIN to create a new ${payload.privacy_class} circle\n${summary}\n` + CircleBridgePolicy.paymentTerms(program.ou, '0', 1, program.ou))
     if (!pin) {
       throw new Error('circle deploy cancelled')
     }
     const result = await postJson('/api/circle/deploy', {
       ...payload,
-      ou: '200000',
+      runtime: program.runtime,
+      code_b64: program.code_b64,
+      ou: program.ou,
       pin
     }, session)
     const circleId = result.circle_id
@@ -2357,8 +2485,10 @@ const deploySealedCircle = async () => {
       throw new Error('circle deploy returned invalid id')
     }
     $('circle-id').value = circleUriOf(circleId, '/index.html')
-    setStatus('deploy-status', `submitted ${result.tx_hash || 'tx'} for ${circleId}`, false)
     setStatus('status', `deployed circle shell ${circleId}`, false)
+    CircleOwner.choose(circleId)
+    const next = payload.resource_mode === 'public_resources' ? [['next', 'publish a home page in manage circle below']] : []
+    CircleOwner.track('deploy-status', 'deploy circle', result.tx_hash, [['circle', circleId], ...next])
   } catch (err) {
     setStatus('deploy-status', err.message || 'deploy failed', true)
   }
@@ -2435,7 +2565,10 @@ bindIfPresent('overlay-open-btn', 'click', async () => {
   syncMainControlsFromOverlay()
   await loadCircle()
 })
-bindIfPresent('deploy-btn', 'click', deploySealedCircle)
+bindIfPresent('deploy-privacy-class', 'change', syncCircleDeployModes)
+bindIfPresent('deploy-resource-mode', 'change', syncCircleDeployModes)
+syncCircleDeployModes()
+bindIfPresent('deploy-btn', 'click', deployCircle)
 bindIfPresent('upload-btn', 'click', uploadSealedAsset)
 bindIfPresent('upload-file', 'change', (event) => {
   const file = event.target.files[0]

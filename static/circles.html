@@ -8,11 +8,294 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>octra circles</title>
-<link rel="stylesheet" href="style.css?v=14">
+<link rel="stylesheet" href="style.css?v=15">
 <style>
 .circle-stack {
   display: grid;
+}
+
+.circle-browser-card,
+.circle-preview-card,
+.circle-collapse {
+  background: #fff;
+}
+
+.circle-deploy-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.circle-deploy-grid .form-row {
+  display: flex;
+  flex-direction: column;
+}
+
+.circle-options {
+  flex: 1;
+  list-style: none;
+  margin: 4px 0 8px;
+  padding: 0;
+  display: grid;
+  align-content: start;
+  gap: 2px;
+}
+
+.circle-options li {
+  display: grid;
+  grid-template-columns: 120px minmax(0, 1fr);
+  gap: 8px;
+  padding: 3px 6px;
+  border-left: 2px solid transparent;
+  color: #5A6A7D;
+  font-size: 11px;
+  line-height: 150%;
+}
+
+.circle-options b {
+  color: #3B567F;
+  font-family: 'SF Mono', 'Consolas', monospace;
+  font-weight: normal;
+}
+
+.circle-options li.is-current {
+  border-left-color: #516E9A;
+  background: #F0F3F8;
+}
+
+.circle-options li.is-current b {
+  font-weight: bold;
+}
+
+.circle-options li.is-off {
+  opacity: 0.45;
+}
+
+.circle-actions .circle-primary {
+  width: auto;
+  min-width: 160px;
+  padding: 8px 16px;
+  background: #516E9A;
+  color: #fff;
+  border: 1px solid #516E9A;
+}
+
+.circle-actions .circle-primary:hover {
+  background: #3B567F;
+  border-color: #3B567F;
+}
+
+.circle-actions {
+  margin-top: 10px;
+}
+
+.circle-status:empty {
+  display: none;
+}
+
+.circle-status-line {
+  display: grid;
+  grid-template-columns: 110px minmax(0, 1fr);
+  gap: 8px;
+  padding: 3px 0;
+  border-bottom: 1px solid #E5E9EF;
+  white-space: normal;
+}
+
+.circle-status-line:last-child {
+  border-bottom: 0;
+}
+
+.circle-status-label {
+  color: #8C9DB6;
+  text-transform: lowercase;
+}
+
+.circle-status-value {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: normal;
+}
+
+.circle-status-link,
+.circle-status-link:hover,
+.circle-status-link:focus-visible {
+  color: #5A7BAA;
+  text-decoration: none;
+  border-bottom: 1px dashed #5A7BAA;
+}
+
+.circle-status-link:hover,
+.circle-status-link:focus-visible {
+  color: #3B567F;
+  border-bottom-color: #3B567F;
+}
+
+.circle-manage-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  margin-top: 6px;
+}
+
+.circle-manage-card {
+  padding: 10px;
+  border: 1px solid #E5E9EF;
+  background: #FAFBFC;
+}
+
+.circle-manage-title {
+  color: #3B567F;
+  font-weight: bold;
+  font-size: 12px;
+  text-transform: lowercase;
+  margin-bottom: 8px;
+}
+
+.circle-manage-card .circle-note {
+  margin-top: 10px;
+}
+
+.circle-tabs {
+  display: flex;
   gap: 0;
+  margin-top: 8px;
+  border-bottom: 2px solid #D0D8E8;
+}
+
+.circle-tab {
+  padding: 6px 16px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -2px;
+  background: transparent;
+  color: #8C9DB6;
+  font-family: Tahoma, arial, sans-serif;
+  font-size: 12px;
+  font-weight: bold;
+  text-transform: lowercase;
+  cursor: pointer;
+}
+
+.circle-tab:hover {
+  color: #3B567F;
+}
+
+.circle-tab.active {
+  color: #3B567F;
+  border-bottom-color: #3B567F;
+}
+
+.circle-tab-panels {
+  margin-top: 10px;
+}
+
+.circle-tab-panel[hidden] {
+  display: none;
+}
+
+.circle-program-runtime,
+.circle-console-hint {
+  margin-bottom: 8px;
+  color: #516E9A;
+  font-size: 11px;
+}
+
+.circle-console {
+  margin-top: 18px;
+}
+
+.circle-console-grid,
+.circle-sealed-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 180px;
+  gap: 0 12px;
+}
+
+.circle-console-result {
+  margin-top: 10px;
+  padding: 6px 10px;
+  background: #F6F7F9;
+  color: #3B567F;
+  font-family: 'SF Mono', 'Consolas', monospace;
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+.circle-console-result[hidden] {
+  display: none;
+}
+
+.circle-console-meta {
+  color: #8C9DB6;
+}
+
+.circle-sealed-fields {
+  margin-bottom: 10px;
+}
+
+.circle-sealed-fields[hidden],
+.circle-tab-panels[data-active="program"] .circle-sealed-fields {
+  display: none;
+}
+
+.circle-sealed-fields .circle-note {
+  grid-column: 1 / -1;
+}
+
+.circle-program-input[hidden] {
+  display: none;
+}
+
+.circle-program-summary {
+  margin-top: 10px;
+  padding: 6px 10px;
+  border: 1px solid #E5E9EF;
+  background: #fff;
+  font-size: 11px;
+}
+
+.circle-program-summary[hidden] {
+  display: none;
+}
+
+.circle-actions .circle-secondary {
+  width: auto;
+  min-width: 140px;
+  padding: 8px 16px;
+  border: 1px solid #D0D7E2;
+}
+
+.circle-actions .circle-primary:disabled {
+  background: #C0C6D0;
+  border-color: #C0C6D0;
+  color: #fff;
+  cursor: default;
+}
+
+.circle-deploy-program {
+  margin-top: 12px;
+}
+
+.circle-deploy-program .circle-program-input {
+  margin-top: 8px;
+}
+
+.circle-manage-card textarea {
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+}
+
+.msg-box[data-state="ok"] {
+  border-left: 3px solid #516E9A;
+  color: #3B567F;
+}
+
+.msg-box[data-state="error"] {
+  border-left: 3px solid #B05A5A;
+  background: #FBF4F4;
+  color: #8C3B4A;
 }
 
 .circle-meta {
@@ -86,12 +369,6 @@
 .circle-fields {
   display: grid;
   gap: 8px;
-}
-
-.circle-browser-card,
-.circle-preview-card,
-.circle-collapse {
-  border-top: 1px solid #E5E9EF;
 }
 
 .circle-browser-card .form-area,
@@ -366,12 +643,23 @@ body.circle-overlay-open {
 }
 
 .modal-btn-primary {
-  background: #EAF0F7;
+  background: #3B567F;
+  color: #fff;
+  border-color: #3B567F;
+}
+
+.modal-btn-primary:hover {
+  background: #516E9A;
+  border-color: #516E9A;
 }
 
 @media (max-width: 980px) {
   .circle-browser-fields,
+  .circle-deploy-grid,
+  .circle-manage-grid,
   .circle-authoring-grid,
+  .circle-console-grid,
+  .circle-sealed-fields,
   .circle-browser-overlay-controls {
     grid-template-columns: 1fr;
   }
@@ -488,6 +776,206 @@ tr:hover td { background: #F6F7F9; }
         </div>
       </div>
 
+      <details class="circle-collapse" id="circle-deploy">
+        <summary class="section-title circle-summary">
+          <span class="circle-summary-line">
+            <span>deploy circle</span>
+            <span class="circle-summary-note">new circle owned by this wallet</span>
+            <span class="circle-summary-arrow"></span>
+          </span>
+        </summary>
+        <div class="circle-collapse-body">
+          <div class="form-area">
+            <div class="circle-deploy-grid">
+              <div class="form-row">
+                <label for="deploy-privacy-class">privacy class</label>
+                <ul class="circle-options" id="deploy-privacy-options">
+                  <li data-value="public"><b>public</b><span>anyone reads it and can call it</span></li>
+                  <li data-value="sealed"><b>sealed</b><span>visible to everyone, only the owner reads it</span></li>
+                  <li data-value="scoped"><b>scoped</b><span>hidden, owner only</span></li>
+                  <li data-value="circle"><b>circle</b><span>same rules as scoped: hidden, owner only</span></li>
+                </ul>
+                <select class="circle-select" id="deploy-privacy-class">
+                  <option value="public" selected>public</option>
+                  <option value="sealed">sealed</option>
+                  <option value="scoped">scoped</option>
+                  <option value="circle">circle</option>
+                </select>
+              </div>
+              <div class="form-row">
+                <label for="deploy-resource-mode">resource mode</label>
+                <ul class="circle-options" id="deploy-resource-options">
+                  <li data-value="public_resources"><b>public_resources</b><span>files are open to anyone</span></li>
+                  <li data-value="sealed_read"><b>sealed_read</b><span>files need the read passphrase</span></li>
+                </ul>
+                <select class="circle-select" id="deploy-resource-mode">
+                  <option value="public_resources" selected>public_resources</option>
+                  <option value="sealed_read">sealed_read</option>
+                </select>
+              </div>
+            </div>
+            <div class="form-row circle-deploy-program">
+              <label for="deploy-program">program</label>
+              <ul class="circle-options" id="deploy-program-options">
+                <li data-value="none"><b>none</b><span>empty circle, add an AML program later in manage circle</span></li>
+                <li data-value="aml"><b>aml</b><span>start with an AML program, runtime octb</span></li>
+                <li data-value="wasm"><b>wasm</b><span>start with a WebAssembly module, runtime wasm_v1, fixed for this circle</span></li>
+              </ul>
+              <select class="circle-select" id="deploy-program">
+                <option value="none" selected>none</option>
+                <option value="aml">aml</option>
+                <option value="wasm">wasm</option>
+              </select>
+              <div class="circle-program-input" id="deploy-program-aml" hidden>
+                <div class="form-row">
+                  <label for="deploy-source">AML source</label>
+                  <textarea id="deploy-source" class="code-editor" rows="10" spellcheck="false" placeholder="paste the AML program here"></textarea>
+                </div>
+                <div class="form-row">
+                  <label for="deploy-aml-file">or an .aml file</label>
+                  <input id="deploy-aml-file" type="file" accept=".aml,.txt">
+                </div>
+              </div>
+              <div class="circle-program-input" id="deploy-program-wasm" hidden>
+                <div class="form-row">
+                  <label for="deploy-wasm-file">wasm module</label>
+                  <input id="deploy-wasm-file" type="file" accept=".wasm,application/wasm">
+                </div>
+              </div>
+            </div>
+            <div class="circle-note" id="deploy-resource-note" hidden>private class requires sealed_read resources</div>
+            <div class="circle-actions">
+              <button class="action-btn circle-primary" id="deploy-btn" type="button">deploy circle</button>
+            </div>
+            <div id="deploy-status" class="msg-box circle-status" role="status"></div>
+          </div>
+        </div>
+      </details>
+
+      <details class="circle-collapse" id="circle-manage">
+        <summary class="section-title circle-summary">
+          <span class="circle-summary-line">
+            <span>manage circle</span>
+            <span class="circle-summary-note">publish pages and files to a circle you own</span>
+            <span class="circle-summary-arrow"></span>
+          </span>
+        </summary>
+        <div class="circle-collapse-body">
+          <div class="form-area">
+            <div class="form-row">
+              <label for="manage-circle-id">circle id</label>
+              <input id="manage-circle-id" type="text" placeholder="oct..." spellcheck="false" autocomplete="off">
+            </div>
+            <div id="manage-header" class="msg-box circle-status" role="status"></div>
+            <div class="circle-tabs" role="tablist">
+              <button class="circle-tab" type="button" role="tab" data-tab="home">home page</button>
+              <button class="circle-tab" type="button" role="tab" data-tab="files">files</button>
+              <button class="circle-tab" type="button" role="tab" data-tab="program">program</button>
+            </div>
+            <div class="circle-tab-panels">
+              <div class="circle-sealed-fields" id="manage-sealed" hidden>
+                <div class="form-row">
+                  <label for="manage-passphrase">read passphrase</label>
+                  <input id="manage-passphrase" type="password" placeholder="the passphrase readers will enter" autocomplete="off">
+                </div>
+                <div class="form-row">
+                  <label for="manage-key-id">key id</label>
+                  <input id="manage-key-id" type="text" value="read-1" spellcheck="false" autocomplete="off">
+                </div>
+                <div class="circle-note">this circle is sealed_read: pages and files are encrypted in this browser with the read passphrase, the network stores only ciphertext. the passphrase is never sent and the field is cleared after each upload.</div>
+              </div>
+              <div class="circle-manage-card circle-tab-panel" role="tabpanel" data-tab="home">
+                <div class="circle-manage-title">home page</div>
+                <div class="form-row">
+                  <label for="home-title">title</label>
+                  <input id="home-title" type="text" placeholder="my circle" autocomplete="off">
+                </div>
+                <div class="form-row">
+                  <label for="home-text">text</label>
+                  <textarea id="home-text" rows="5" placeholder="what this circle is about"></textarea>
+                </div>
+                <div class="circle-actions">
+                  <button class="action-btn circle-primary" id="home-publish" type="button">publish home page</button>
+                </div>
+                <div class="circle-note">creates /index.html, the page that opens at oct://circle-id/index.html. on sealed_read circles it is encrypted with the read passphrase above.</div>
+              </div>
+              <div class="circle-manage-card circle-tab-panel" role="tabpanel" data-tab="files" hidden>
+                <div class="circle-manage-title">upload files</div>
+                <div class="form-row">
+                  <label for="manage-file">files</label>
+                  <input id="manage-file" type="file" multiple>
+                </div>
+                <div class="form-row">
+                  <label for="manage-folder">or a whole site folder</label>
+                  <input id="manage-folder" type="file" webkitdirectory multiple>
+                </div>
+                <div class="form-row">
+                  <label for="manage-path">path in the circle, for a single file</label>
+                  <input id="manage-path" type="text" placeholder="/index.html" spellcheck="false" autocomplete="off">
+                </div>
+                <div class="circle-actions">
+                  <button class="action-btn circle-primary" id="manage-upload" type="button">upload files</button>
+                </div>
+                <div class="circle-note">public_resources circles get plain files, sealed_read circles get files encrypted with the read passphrase above. folder paths are kept, so folder/index.html opens at oct://circle-id/index.html. each file up to 32 MiB: plain files over 2 MiB go in parts, encrypted files go in one transaction each. one PIN for all files.</div>
+              </div>
+              <div class="circle-manage-card circle-tab-panel" role="tabpanel" data-tab="program" hidden>
+                <div class="circle-manage-title">program</div>
+                <div class="circle-program-runtime" id="program-runtime">enter the circle id above to see its runtime</div>
+                <div class="circle-program-input" id="program-aml">
+                  <div class="form-row">
+                    <label for="program-source">AML source</label>
+                    <textarea id="program-source" class="code-editor" rows="12" spellcheck="false" placeholder="paste the AML program here"></textarea>
+                  </div>
+                  <div class="form-row">
+                    <label for="program-aml-file">or an .aml file</label>
+                    <input id="program-aml-file" type="file" accept=".aml,.txt">
+                  </div>
+                </div>
+                <div class="circle-program-input" id="program-wasm" hidden>
+                  <div class="form-row">
+                    <label for="program-wasm-file">wasm module</label>
+                    <input id="program-wasm-file" type="file" accept=".wasm,application/wasm">
+                  </div>
+                </div>
+                <div class="circle-actions">
+                  <button class="action-btn circle-secondary" id="program-check" type="button">check program</button>
+                  <button class="action-btn circle-primary" id="program-set" type="button" disabled>set program</button>
+                </div>
+                <div class="circle-program-summary" id="program-summary" hidden></div>
+                <div class="circle-note">the runtime is fixed at deploy: octb circles take AML, wasm_v1 circles take a .wasm module. only the owner can set the program. other people can call it only on public circles.</div>
+                <div id="program-status" class="msg-box circle-status" role="status"></div>
+                <div class="circle-console" id="program-console">
+                  <div class="circle-manage-title">program console</div>
+                  <div class="circle-console-grid">
+                    <div class="form-row">
+                      <label for="console-method">method</label>
+                      <select class="circle-select" id="console-method"></select>
+                    </div>
+                    <div class="form-row" id="console-amount-row" hidden>
+                      <label for="console-amount">amount, OCT</label>
+                      <input id="console-amount" type="text" value="0" spellcheck="false" autocomplete="off">
+                    </div>
+                  </div>
+                  <div class="circle-console-hint" id="console-hint">enter the circle id above to load its methods</div>
+                  <div class="form-row">
+                    <label for="console-args">arguments, JSON array</label>
+                    <textarea id="console-args" class="code-editor" rows="3" spellcheck="false">[]</textarea>
+                  </div>
+                  <div class="circle-actions">
+                    <button class="action-btn circle-secondary" id="console-read" type="button" disabled>read</button>
+                    <button class="action-btn circle-primary" id="console-send" type="button" disabled>send</button>
+                  </div>
+                  <div class="circle-console-result" id="console-result" hidden></div>
+                  <div class="circle-note">read runs a view method on the node and costs nothing. send signs a circle call: the node estimates the work, the PIN prompt shows the method, arguments, amount and fee.</div>
+                  <div id="console-status" class="msg-box circle-status" role="status"></div>
+                </div>
+              </div>
+            </div>
+            <div id="manage-status" class="msg-box circle-status" role="status"></div>
+          </div>
+        </div>
+      </details>
+
     </div>
   </div>
 
@@ -522,6 +1010,12 @@ tr:hover td { background: #F6F7F9; }
 <script src="amount_units.js"></script>
 <script src="circle_bridge_policy.js?v=9"></script>
 <script src="circle_asset_chunks.js?v=1"></script>
-<script src="circles.js?v=9"></script>
+<script src="call_estimate.js"></script>
+<script src="circles.js?v=17"></script>
+<script src="circle_header.js?v=1"></script>
+<script src="circle_owner.js?v=7"></script>
+<script src="circle_program_fee.js?v=1"></script>
+<script src="circle_program.js?v=6"></script>
+<script src="circle_console.js?v=1"></script>
 </body>
 </html>

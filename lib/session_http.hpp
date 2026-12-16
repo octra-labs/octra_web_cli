@@ -29,7 +29,7 @@ inline bool session_required(const httplib::Request& request) {
         || path == "/api/send" || path == "/api/key_switch" || path == "/api/encrypt"
         || path == "/api/decrypt" || path == "/api/token/transfer"
         || path == "/api/contract/deploy" || path == "/api/contract/call"
-        || path == "/api/keys/private";
+        || path == "/api/keys/private" || path == "/api/relay/request";
 }
 
 class SessionServer : public httplib::Server {
@@ -72,7 +72,7 @@ class SessionServer : public httplib::Server {
             if (busy()) return;
             if (!check_(request, response)) return;
             const bool read = request.method == "GET" && (request.path.rfind("/api/relay/", 0) == 0
-                || request.path == "/api/balance" || request.path == "/api/stealth/scan"
+                || request.path == "/api/balance" || request.path == "/api/price" || request.path == "/api/stealth/scan"
                 || request.path == "/api/pvac/cipher_structure" || request.path == "/api/pvac/upgrade_status");
             if (read || (!scoped && (request.path == "/api/circle/compute" || request.path == "/api/tx/retry"
                 || request.path == "/api/tx/discard"))) lease.unlock();

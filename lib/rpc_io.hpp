@@ -46,6 +46,10 @@ inline bool rpc_refusal(int status) {
     return status == 429 || status == 503;
 }
 
+inline bool rpc_closed(int status) {
+    return status == 403;
+}
+
 inline RpcLink rpc_link(httplib::Error error) {
     switch (error) {
     case httplib::Error::Connection:
@@ -81,7 +85,7 @@ RpcBody rpc_post(Client& client, const std::string& path, std::string body,
     request.body = std::move(body);
     request.headers = {{"Content-Type", "application/json"},
         {"User-Agent", "Octra-Wallet/0.04.10"}, {"Accept-Encoding", "identity"}};
-    const auto keeps_refusal = [&] { return !accept_errors && rpc_refusal(out.status); };
+    const auto keeps_refusal = [&] { return !accept_errors && (rpc_refusal(out.status) || rpc_closed(out.status)); };
     const auto cap = [&] { return keeps_refusal() ? std::min(limit, rpc_refusal_limit) : limit; };
     const auto http_error = [&] { return "RPC HTTP " + std::to_string(out.status); };
     const auto oversize = [&] { return keeps_refusal() ? http_error() : std::string("rpc response too large"); };

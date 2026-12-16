@@ -726,7 +726,7 @@ resource_compute_validator_map(const nlohmann::json& proof) {
     return validators;
 }
 
-inline std::array<uint8_t, 32> resource_compute_validator_set_hash(
+inline std::string resource_compute_validator_set_payload(
         const nlohmann::json& proof,
         const std::map<std::string, ResourceComputeValidator>& validators) {
     const bool weighted = proof.value("weighted", false);
@@ -791,9 +791,16 @@ inline std::array<uint8_t, 32> resource_compute_validator_set_hash(
             compute_put_string(encoded, compute_weight_string(entry.second.weight));
         }
     }
+    return encoded;
+}
+
+inline std::array<uint8_t, 32> resource_compute_validator_set_hash(
+        const nlohmann::json& proof,
+        const std::map<std::string, ResourceComputeValidator>& validators) {
+    const auto payload = resource_compute_validator_set_payload(proof, validators);
     return compute_domain_hash(
-        weighted ? "octra:consensus_validator_set:v2" : "octra:consensus_validator_set:v1",
-        encoded);
+        proof.value("weighted", false) ? "octra:validator_set:weights" : "octra:validator_set:members",
+        payload);
 }
 
 inline std::array<uint8_t, 32> resource_compute_certificate_hash(

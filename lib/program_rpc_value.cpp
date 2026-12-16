@@ -167,20 +167,20 @@ std::optional<std::string> submit_value(
         || !value.contains("tx_hash")
         || !value["tx_hash"].is_string()
         || !value.contains("nonce")
-        || !value.contains("ou_cost")
-        || !value["ou_cost"].is_string()) return std::nullopt;
+        || !value.contains("ou_cost")) return std::nullopt;
     int returned_nonce = 0;
     uint64_t cost = 0;
     const auto base = base_fee(package_bytes);
     const auto& hash = value["tx_hash"].get_ref<const std::string&>();
-    const auto& ou_cost = value["ou_cost"].get_ref<const std::string&>();
     if (!base
         || !hash_text(hash)
         || hash != expected_hash
         || !json_int(value["nonce"], returned_nonce)
-        || returned_nonce != nonce
-        || !decimal_u64(ou_cost, cost)
-        || cost != *base) return std::nullopt;
+        || returned_nonce != nonce) return std::nullopt;
+    const auto& price = value["ou_cost"];
+    if (!price.is_null() && (!price.is_string()
+        || !decimal_u64(price.get_ref<const std::string&>(), cost)
+        || cost != *base)) return std::nullopt;
     return hash;
 }
 

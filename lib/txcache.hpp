@@ -75,16 +75,18 @@ public:
         if (!p.empty()) open_u(p);
     }
 
-    void ensure_identity(const std::string& schema, const std::string& rpc_url) {
+    void ensure_identity(const std::string& schema, const std::string& rpc_url, const std::string& chain_id) {
         const auto stored_schema = get("meta:schema");
         const auto stored_rpc = get("meta:rpc_url");
-        if (stored_schema == schema && stored_rpc == rpc_url) return;
-        if (!stored_schema.empty() || !stored_rpc.empty())
-            fprintf(stderr, "txcache: identity mismatch schema = %s rpc = %s, clearing\n",
-                    stored_schema.c_str(), stored_rpc.c_str());
+        const auto stored_chain = get("meta:chain_id");
+        if (stored_schema == schema && stored_rpc == rpc_url && stored_chain == chain_id) return;
+        if (!stored_schema.empty() || !stored_rpc.empty() || !stored_chain.empty())
+            fprintf(stderr, "txcache: identity mismatch schema = %s rpc = %s chain = %s, clearing\n",
+                    stored_schema.c_str(), stored_rpc.c_str(), stored_chain.c_str());
         clear();
         put("meta:schema", schema);
         put("meta:rpc_url", rpc_url);
+        put("meta:chain_id", chain_id);
     }
 
     void put(const std::string& key, const std::string& val) {

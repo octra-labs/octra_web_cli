@@ -413,7 +413,7 @@ async function doSellSwap(humanAmount) {
     method: 'swap_token_to_oct',
     params: [amountValue],
     ou: SWAP_FEE_OU
-  }, 'grant confirmed; swap ' + humanAmount + ' ' + TOKEN_SYMBOL + ' for OCT\nfee: '
+  }, 'grant confirmed, swap ' + humanAmount + ' ' + TOKEN_SYMBOL + ' for OCT\nfee: '
     + AmountUnits.format(SWAP_FEE_OU, 6) + ' OCT\ntotal OCT debit for this transaction: '
     + AmountUnits.format(SWAP_FEE_OU, 6));
   if (!r.tx_hash) throw new Error('swap: no tx_hash');

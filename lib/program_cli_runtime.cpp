@@ -420,7 +420,7 @@ RunResult run_deploy(
                 public_key,
                 account->next_nonce,
                 timestamp)) {
-            result.error = "Program transaction signing failed";
+            result.error = signer.error().empty() ? "Program transaction signing failed" : signer.error();
             return result;
         }
         const auto expected_tx_hash = transaction_hash(transaction);

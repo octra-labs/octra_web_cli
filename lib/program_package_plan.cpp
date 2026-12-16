@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <utility>
+#include <vector>
 
 #include "../crypto_utils.hpp"
 #include "program_cli_detail.hpp"
@@ -16,6 +18,8 @@
 namespace octra::program_cli {
 
 namespace {
+
+constexpr size_t linked_call_limit = 1024;
 
 bool base64_text(const std::string& value) {
     if (value.empty() || value.size() % 4 != 0) return false;
@@ -115,7 +119,7 @@ public:
     }
 };
 
-bool inspect_code(const std::string& code, std::string& error) {
+bool inspect_code(const std::string& code, std::string& error, uint32_t* count = nullptr) {
     WireReader reader(code);
     std::string magic;
     uint16_t version = 0;
@@ -134,6 +138,7 @@ bool inspect_code(const std::string& code, std::string& error) {
         error = "Program bytecode header is invalid";
         return false;
     }
+    if (count) *count = instructions;
     return true;
 }
 
@@ -141,7 +146,8 @@ bool inspect_certificate(
     const std::string& certificate,
     const std::string& code,
     const SourceBundle& sources,
-    std::string& error) {
+    std::string& error,
+    nlohmann::json* parsed = nullptr) {
     try {
         if (certificate.empty()
             || !detail::json_shape_ok(
@@ -200,6 +206,7 @@ bool inspect_certificate(
             error = "Program certificate is invalid";
             return false;
         }
+        if (parsed) *parsed = value;
     } catch (...) {
         error = "Program certificate is invalid";
         return false;
@@ -207,9 +214,10 @@ bool inspect_certificate(
     return true;
 }
 
-bool inspect_envelope(
+bool read_envelope(
     const std::string& raw,
-    const SourceBundle& sources,
+    std::string& code,
+    std::string& certificate,
     std::string& error) {
     WireReader reader(raw);
     std::string magic;
@@ -217,8 +225,6 @@ bool inspect_envelope(
     uint16_t flags = 0;
     uint32_t code_size = 0;
     uint32_t certificate_size = 0;
-    std::string code;
-    std::string certificate;
     if (!reader.bytes(4, magic)
         || !reader.u16(version)
         || !reader.u16(flags)
@@ -237,8 +243,20 @@ bool inspect_envelope(
         error = "Program envelope is invalid";
         return false;
     }
-    return inspect_code(code, error)
-        && inspect_certificate(certificate, code, sources, error);
+    return true;
+}
+
+bool inspect_envelope(
+    const std::string& raw,
+    const SourceBundle& sources,
+    std::string& error,
+    nlohmann::json* parsed = nullptr,
+    uint32_t* count = nullptr) {
+    std::string code;
+    std::string certificate;
+    return read_envelope(raw, code, certificate, error)
+        && inspect_code(code, error, count)
+        && inspect_certificate(certificate, code, sources, error, parsed);
 }
 
 bool inspect_sources(const SourceBundle& sources, std::string& error) {
@@ -279,9 +297,9 @@ bool inspect_sources(const SourceBundle& sources, std::string& error) {
     return true;
 }
 
-bool inspect_package(
+bool read_package(
     const std::string& raw,
-    const SourceBundle& expected,
+    SourceBundle& found,
     std::string& envelope,
     std::string& error) {
     WireReader reader(raw);
@@ -302,8 +320,7 @@ bool inspect_package(
         || profile != 1
         || main_path != "main.aml"
         || count == 0
-        || count > detail::max_source_files
-        || count != expected.files.size()) {
+        || count > detail::max_source_files) {
         error = "Program package header is invalid";
         return false;
     }
@@ -318,10 +335,8 @@ bool inspect_package(
             || !reader.u32(body_size)
             || body_size > detail::max_source_bytes
             || !reader.bytes(body_size, body)
-            || !valid_source_path(path)
-            || path != expected.files[index].path
-            || body != expected.files[index].body) {
-            error = "Program package sources do not match local files";
+            || !valid_source_path(path)) {
+            error = "Program package sources are invalid";
             return false;
         }
         source_total += path.size() + body.size();
@@ -329,6 +344,8 @@ bool inspect_package(
             error = "Program package sources exceed limit";
             return false;
         }
+        if (path == "main.aml") found.main_source = body;
+        found.files.push_back({std::move(path), std::move(body)});
     }
     uint32_t envelope_size = 0;
     if (!reader.u32(envelope_size)
@@ -338,9 +355,120 @@ bool inspect_package(
         error = "Program package length is invalid";
         return false;
     }
+    return true;
+}
+
+bool inspect_package(
+    const std::string& raw,
+    const SourceBundle& expected,
+    std::string& envelope,
+    std::string& error) {
+    SourceBundle found;
+    if (!read_package(raw, found, envelope, error)) return false;
+    if (found.files.size() != expected.files.size()) {
+        error = "Program package header is invalid";
+        return false;
+    }
+    for (size_t index = 0; index < found.files.size(); ++index) {
+        if (found.files[index].path != expected.files[index].path
+            || found.files[index].body != expected.files[index].body) {
+            error = "Program package sources do not match local files";
+            return false;
+        }
+    }
     return inspect_envelope(envelope, expected, error);
 }
 
+std::vector<std::string> field_names(const nlohmann::json& value) {
+    std::vector<std::string> names;
+    for (auto item = value.begin(); item != value.end(); ++item) names.push_back(item.key());
+    return names;
+}
+
+bool text_field(const nlohmann::json& value, const char* key) {
+    return value.contains(key)
+        && value[key].is_string()
+        && !value[key].get_ref<const std::string&>().empty();
+}
+
+bool linked_call(const nlohmann::json& item) {
+    if (!item.is_object()
+        || !text_field(item, "address")
+        || !valid_address(item["address"].get_ref<const std::string&>())
+        || !text_field(item, "method")) return false;
+    const auto names = field_names(item);
+    if (names == std::vector<std::string>{"address", "method", "target_package"})
+        return base64_text(item["target_package"].get_ref<const std::string&>());
+    return names == std::vector<std::string>{"address", "inputs", "method", "output"}
+        && text_field(item, "output")
+        && item["inputs"].is_array()
+        && std::all_of(item["inputs"].begin(), item["inputs"].end(), [](const nlohmann::json& kind) {
+            return kind.is_string() && !kind.get_ref<const std::string&>().empty();
+        });
+}
+
+nlohmann::json linked_calls(const nlohmann::json& payload) {
+    const auto names = field_names(payload);
+    if (names == std::vector<std::string>{"caller_image", "calls", "source"}) {
+        const auto& calls = payload["calls"];
+        if (!calls.is_array() || calls.empty() || calls.size() > linked_call_limit
+            || !std::all_of(calls.begin(), calls.end(), linked_call)) return nullptr;
+        return calls;
+    }
+    if (names != std::vector<std::string>{"address", "caller_image", "method", "source", "target_package"})
+        return nullptr;
+    const nlohmann::json call = {
+        {"address", payload["address"]},
+        {"method", payload["method"]},
+        {"target_package", payload["target_package"]}
+    };
+    if (!linked_call(call)) return nullptr;
+    return nlohmann::json::array({call});
+}
+
+nlohmann::ordered_json call_binding(const nlohmann::json& call, const std::string& hash) {
+    nlohmann::ordered_json binding = {
+        {"schema", "aml_call_1"},
+        {"address", call["address"].get<std::string>()},
+        {"image_sha256", hash},
+        {"method", call["method"].get<std::string>()}
+    };
+    if (call.contains("target_package")) return binding;
+    auto inputs = nlohmann::ordered_json::array();
+    for (const auto& kind : call["inputs"]) inputs.push_back(kind.get<std::string>());
+    binding["inputs"] = std::move(inputs);
+    binding["output"] = call["output"].get<std::string>();
+    return binding;
+}
+
+bool call_pins(const nlohmann::json& certificate, const nlohmann::json& calls, std::vector<std::string>& hashes) {
+    if (!certificate.is_object() || !certificate.contains("call_targets")) return false;
+    const auto& pins = certificate["call_targets"];
+    if (!pins.is_array() || pins.size() != calls.size()) return false;
+    for (size_t index = 0; index < pins.size(); ++index) {
+        const auto& pin = pins[index];
+        if (!pin.is_array() || pin.size() != 2 || !pin[0].is_string() || !digest_text(pin[1])
+            || pin[0] != calls[index]["address"]) return false;
+        hashes.push_back(pin[1].get<std::string>());
+    }
+    return true;
+}
+
+std::string link_text(const nlohmann::json& calls, const std::vector<std::string>& hashes) {
+    if (calls.size() == 1) return call_binding(calls[0], hashes[0]).dump();
+    auto rows = nlohmann::ordered_json::array();
+    for (size_t index = 0; index < calls.size(); ++index) rows.push_back(call_binding(calls[index], hashes[index]));
+    return rows.dump();
+}
+
+}
+
+SourceResult validate_sources(SourceBundle sources) {
+    SourceResult out;
+    out.bundle = std::move(sources);
+    if (!inspect_sources(out.bundle, out.error)) return out;
+    out.ok = true;
+    return out;
 }
 
 ArtifactResult inspect_compile_package(
@@ -372,7 +500,7 @@ ArtifactResult inspect_compile_package(
     if (!decode_base64(envelope_b64, detail::max_envelope_bytes, envelope, out.error)) {
         return out;
     }
-    if (!inspect_envelope(envelope, sources, out.error)) return out;
+    if (!inspect_envelope(envelope, sources, out.error, &out.artifact.certificate)) return out;
     std::string package;
     if (!decode_base64(package_b64, detail::max_package_bytes, package, out.error)) {
         return out;
@@ -415,6 +543,105 @@ ArtifactResult inspect_compile_package(
             out.artifact.instructions = static_cast<int>(instructions);
         }
     }
+    out.ok = true;
+    return out;
+}
+
+ArtifactResult inspect_linked_package(
+    const nlohmann::json& result,
+    const SourceBundle& sources) {
+    ArtifactResult out;
+    if (!inspect_sources(sources, out.error)) return out;
+    if (sources.files.size() != 1) {
+        out.error = "Linked Program calls need one main.aml source";
+        return out;
+    }
+    if (!result.is_object()
+        || !result.contains("program_envelope")
+        || !result["program_envelope"].is_string()
+        || !result.contains("deploy_payload")
+        || !result["deploy_payload"].is_string()
+        || (result.contains("bytecode") && result["bytecode"] != result["program_envelope"])) {
+        out.error = "Node did not return a complete linked Program";
+        return out;
+    }
+    const auto& envelope_b64 = result["program_envelope"].get_ref<const std::string&>();
+    const auto& payload_b64 = result["deploy_payload"].get_ref<const std::string&>();
+    std::string envelope;
+    std::string payload;
+    if (envelope_b64.size() > detail::max_envelope_b64_bytes
+        || payload_b64.size() > detail::max_package_b64_bytes
+        || !decode_base64(envelope_b64, detail::max_envelope_bytes, envelope, out.error)
+        || !decode_base64(payload_b64, detail::max_package_bytes, payload, out.error)) {
+        out.error = "Linked Program encoding is invalid";
+        return out;
+    }
+    if (payload.rfind("{\"", 0) != 0
+        || !detail::json_shape_ok(payload, 16, detail::max_project_json_items, detail::JsonRoot::object)) {
+        out.error = "Linked Program payload is invalid";
+        return out;
+    }
+    const auto linked = nlohmann::json::parse(payload, nullptr, false);
+    const auto calls = linked.is_object() ? linked_calls(linked) : nlohmann::json(nullptr);
+    if (calls.is_null()
+        || !linked["source"].is_string()
+        || !linked["caller_image"].is_string()) {
+        out.error = "Linked Program payload is invalid";
+        return out;
+    }
+    if (linked["source"].get_ref<const std::string&>() != sources.main_source) {
+        out.error = "Linked Program source differs from local files";
+        return out;
+    }
+    if (linked["caller_image"].get_ref<const std::string&>() != envelope_b64) {
+        out.error = "Linked Program image differs from its payload";
+        return out;
+    }
+    std::string code;
+    std::string certificate;
+    if (!read_envelope(envelope, code, certificate, out.error)) return out;
+    const auto pinned = nlohmann::json::parse(certificate, nullptr, false);
+    std::vector<std::string> hashes;
+    if (!call_pins(pinned, calls, hashes)) {
+        out.error = "Linked Program certificate does not pin its call targets";
+        return out;
+    }
+    SourceBundle pinned_sources;
+    pinned_sources.files = {{"link.json", link_text(calls, hashes)}, {"main.aml", sources.main_source}};
+    pinned_sources.main_source = sources.main_source;
+    uint32_t count = 0;
+    if (!inspect_envelope(envelope, pinned_sources, out.error, &out.artifact.certificate, &count)) return out;
+    out.artifact.envelope_b64 = envelope_b64;
+    out.artifact.package_b64 = payload_b64;
+    out.artifact.instructions = static_cast<int>(count);
+    out.artifact.version = out.artifact.certificate.value("compiler_version", "");
+    out.artifact.calls = calls;
+    out.ok = true;
+    return out;
+}
+
+bool linked_payload(const std::string& payload_b64) {
+    return payload_b64.rfind("eyJ", 0) == 0;
+}
+
+ArtifactResult inspect_creation_package(
+    const std::string& package_b64,
+    SourceBundle& sources) {
+    ArtifactResult out;
+    std::string package;
+    std::string envelope;
+    if (package_b64.size() > detail::max_package_b64_bytes
+        || !decode_base64(package_b64, detail::max_package_bytes, package, out.error)
+        || !read_package(package, sources, envelope, out.error)
+        || !inspect_sources(sources, out.error)) return out;
+    uint32_t count = 0;
+    if (!inspect_envelope(envelope, sources, out.error, &out.artifact.certificate, &count)) return out;
+    out.artifact.envelope_b64 = octra::base64_encode(
+        reinterpret_cast<const uint8_t*>(envelope.data()),
+        envelope.size());
+    out.artifact.package_b64 = package_b64;
+    out.artifact.instructions = static_cast<int>(count);
+    out.artifact.version = out.artifact.certificate.value("compiler_version", "");
     out.ok = true;
     return out;
 }

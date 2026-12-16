@@ -61,6 +61,8 @@ struct CompileArtifact {
     std::string package_b64;
     std::string version;
     int instructions = 0;
+    nlohmann::json certificate;
+    nlohmann::json calls;
 };
 
 struct ArtifactResult {
@@ -74,9 +76,17 @@ std::string help_text(const std::string& name);
 bool valid_address(const std::string& address);
 bool valid_source_path(const std::string& path);
 SourceResult load_sources(const Options& options);
+SourceResult validate_sources(SourceBundle sources);
 ArtifactResult inspect_compile_package(
     const nlohmann::json& result,
     const SourceBundle& sources);
+ArtifactResult inspect_linked_package(
+    const nlohmann::json& result,
+    const SourceBundle& sources);
+bool linked_payload(const std::string& payload_b64);
+ArtifactResult inspect_creation_package(
+    const std::string& package_b64,
+    SourceBundle& sources);
 nlohmann::json compile_files_json(const SourceBundle& sources);
 nlohmann::json verify_files_json(const SourceBundle& sources);
 std::string deploy_params(const Options& options, std::string& error);

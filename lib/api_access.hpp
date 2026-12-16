@@ -127,7 +127,7 @@ public:
                 it = entries_.erase(it);
             } else ++it;
         }
-        if (entries_.size() >= 64) throw std::runtime_error("too many wallet sessions; lock and sign in again");
+        if (entries_.size() >= 64) throw std::runtime_error("too many wallet sessions, lock and sign in again");
         auto key = random_key();
         entries_.push_back({key, random_key(), address, generation, now + std::chrono::hours(8)});
         return key;

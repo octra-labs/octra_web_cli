@@ -88,14 +88,30 @@ inline std::string decimal_text(const std::string& value) {
     return first == std::string::npos ? "0" : value.substr(first);
 }
 
-inline std::string signing_json(const Transaction& tx) {
-    std::string s = "{\"from\":\"" + json_escape(tx.from) + "\""
+struct FeeLimits {
+    std::string max_fee, vm_budget;
+};
+
+inline std::string fee_term(const std::string& value) {
+    const auto text = decimal_text(value);
+    if (text.size() > 1024) throw TxInputError("fee order numeric field exceeds network length");
+    return text;
+}
+
+inline std::string money_json(const Transaction& tx, const FeeLimits* limits) {
+    if (limits && !tx.ou.empty()) throw TxInputError("fee order must not contain exact OU");
+    const std::string price = limits
+        ? ",\"max_fee\":\"" + fee_term(limits->max_fee) + "\",\"vm_budget\":\"" + fee_term(limits->vm_budget)
+        : ",\"ou\":\"" + decimal_text(tx.ou);
+    return "{\"from\":\"" + json_escape(tx.from) + "\""
         ",\"to_\":\"" + json_escape(tx.to_) + "\""
         ",\"amount\":\"" + decimal_text(tx.amount) + "\""
         ",\"nonce\":" + std::to_string(tx.nonce) +
-        ",\"ou\":\"" + decimal_text(tx.ou) + "\""
-        ",\"timestamp\":" + format_timestamp(tx.timestamp) +
-        ",\"op_type\":\"" + json_escape(tx.op_type.empty() ? "standard" : tx.op_type) + "\"";
+        price + "\",\"timestamp\":" + format_timestamp(tx.timestamp);
+}
+
+inline std::string signing_json(const Transaction& tx, const FeeLimits* limits = nullptr) {
+    std::string s = money_json(tx, limits) + ",\"op_type\":\"" + json_escape(tx.op_type.empty() ? "standard" : tx.op_type) + "\"";
     if (!tx.encrypted_data.empty())
         s += ",\"encrypted_data\":\"" + json_escape(tx.encrypted_data) + "\"";
     if (!tx.message.empty())
@@ -118,16 +134,11 @@ inline void sign_transaction(Transaction& tx, const uint8_t sk[64]) {
         reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), sk);
 }
 
-inline std::string hash_json(const Transaction& tx) {
+inline std::string hash_json(const Transaction& tx, const FeeLimits* limits = nullptr) {
     const auto optional = [](const std::string& value) {
         return value.empty() ? std::string("null") : "\"" + json_escape(value) + "\"";
     };
-    return "{\"from\":\"" + json_escape(tx.from) + "\""
-        ",\"to_\":\"" + json_escape(tx.to_) + "\""
-        ",\"amount\":\"" + decimal_text(tx.amount) + "\""
-        ",\"nonce\":" + std::to_string(tx.nonce) +
-        ",\"ou\":\"" + decimal_text(tx.ou) + "\""
-        ",\"timestamp\":" + format_timestamp(tx.timestamp) +
+    return money_json(tx, limits) +
         ",\"signature\":\"" + json_escape(tx.signature) + "\""
         ",\"op_type\":\"" + json_escape(tx.op_type.empty() ? "standard" : tx.op_type) + "\""
         ",\"public_key\":" + optional(tx.public_key) +
@@ -135,23 +146,28 @@ inline std::string hash_json(const Transaction& tx) {
         ",\"encrypted_data\":" + optional(tx.encrypted_data) + "}";
 }
 
-inline std::string tx_hash(const Transaction& tx) {
-    const std::string msg = hash_json(tx);
+inline std::string tx_hash(const Transaction& tx, const FeeLimits* limits = nullptr) {
+    const std::string msg = hash_json(tx, limits);
     auto h = sha256(reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
     return hex_encode(h.data(), 32);
 }
 
-inline nlohmann::json build_tx_json(const Transaction& tx) {
+inline nlohmann::json build_tx_json(const Transaction& tx, const FeeLimits* limits = nullptr) {
     nlohmann::json j;
     j["from"] = tx.from;
     j["to_"] = tx.to_;
     j["amount"] = decimal_text(tx.amount);
     j["nonce"] = tx.nonce;
-    j["ou"] = decimal_text(tx.ou);
+    if (limits) {
+        if (!tx.ou.empty()) throw TxInputError("fee order must not contain exact OU");
+        j["max_fee"] = fee_term(limits->max_fee);
+        j["vm_budget"] = fee_term(limits->vm_budget);
+    } else j["ou"] = decimal_text(tx.ou);
     j["timestamp"] = tx.timestamp;
     j["signature"] = tx.signature;
     if (!tx.public_key.empty()) j["public_key"] = tx.public_key;
     if (!tx.op_type.empty()) j["op_type"] = tx.op_type;
+    else if (limits) j["op_type"] = "standard";
     if (!tx.encrypted_data.empty()) j["encrypted_data"] = tx.encrypted_data;
     if (!tx.message.empty()) j["message"] = tx.message;
     return j;

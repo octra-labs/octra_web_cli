@@ -51,7 +51,7 @@ inline std::string program_params(const nlohmann::json& body) {
         text = body["params_raw"].get<std::string>();
     } else if (body.contains("params")) text = body["params"].dump();
     if (!program_args(text))
-        throw std::invalid_argument("invalid program parameters; use params_raw for large integers");
+        throw std::invalid_argument("invalid program parameters, use params_raw for large integers");
     return text;
 }
 

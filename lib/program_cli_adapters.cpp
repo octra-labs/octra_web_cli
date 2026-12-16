@@ -12,6 +12,7 @@
 
 #include "endpoint_policy.hpp"
 #include "tx_builder.hpp"
+#include "tx_signing.hpp"
 
 namespace octra::program_cli {
 
@@ -59,7 +60,7 @@ bool NodeRpc::same_origin(const ProgramRpc& other) const noexcept {
         && program_rpc::same_origin(read_client_, node->read_client_);
 }
 
-WalletSigner::WalletSigner(ProgramWallet& wallet) noexcept : wallet_(wallet) {}
+WalletSigner::WalletSigner(ProgramWallet& wallet, NodeRpc& rpc) noexcept : wallet_(wallet), rpc_(rpc) {}
 
 const std::string& WalletSigner::address() const noexcept {
     return wallet_.address();
@@ -69,13 +70,32 @@ const std::string& WalletSigner::public_key_b64() const noexcept {
     return wallet_.public_key_b64();
 }
 
-bool WalletSigner::sign(octra::Transaction& transaction) noexcept {
+bool WalletSigner::refuse(const char* reason) noexcept {
     try {
-        octra::sign_transaction(transaction, wallet_.secret_key());
-        return true;
+        error_ = reason;
     } catch (...) {
-        return false;
+        error_.clear();
     }
+    return false;
+}
+
+bool WalletSigner::sign(octra::Transaction& transaction) noexcept {
+    error_.clear();
+    try {
+        const auto profile = octra::tx_profile(wallet_.chain_id(), wallet_.signing_domain());
+        const auto runtime = rpc_.call("octra_runtimeVersion", nlohmann::json::array());
+        if (!runtime.ok) return refuse("cannot verify transaction RPC network");
+        sign_for_network(transaction, wallet_.secret_key(), profile, runtime.value);
+        return true;
+    } catch (const std::exception& error) {
+        return refuse(error.what());
+    } catch (...) {
+        return refuse("Program transaction signing failed");
+    }
+}
+
+const std::string& WalletSigner::error() const noexcept {
+    return error_;
 }
 
 void WalletSigner::clear() noexcept {

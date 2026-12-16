@@ -64,7 +64,7 @@ let _ethProvider = null;
 let _ethRpcId = 0;
 let _capRequest = null;
 let _bridgePending = false;
-let _bridgeCaps = Object.freeze({ status: 'loading', mint: null, burn: null });
+let _bridgeCaps = Object.freeze({ status: 'loading', paused: null, vault: null, mint: null, burn: null });
 
 const ethRpc = async (method, params) => {
   const id = ++_ethRpcId;
@@ -112,7 +112,8 @@ const readBridgeCaps = async () => {
     readContractUint(burn.daily),
     readContractUint(burn.used),
     readContractUint(burn.day),
-    ethRpc('eth_getBlockByNumber', ['latest', false])
+    ethRpc('eth_getBlockByNumber', ['latest', false]),
+    readContractUint('0x5c975abb')
   ]);
   const block = values[8];
   if (!block || typeof block !== 'object') throw new Error('invalid ethereum block');
@@ -120,15 +121,42 @@ const readBridgeCaps = async () => {
   const currentDay = timestamp / 86400n;
   return Object.freeze({
     status: 'ready',
+    paused: values[9] !== 0n,
     mint: capState(values[0], values[1], values[2], values[3], currentDay),
     burn: capState(values[4], values[5], values[6], values[7], currentDay)
   });
 };
 
+const readVaultPause = () =>
+  wcli('POST', '/program/view', {address: BRIDGE_VAULT, method: 'is_paused', params: []}, pinWallet)
+    .then(reply => String(reply && reply.result) === '1');
+
+const bridgePause = () => {
+  if (_bridgeCaps.paused === true) return 'bridge paused on ethereum';
+  if (_bridgeCaps.vault === true) return 'bridge paused on octra';
+  if (_octraAddr && _bridgeCaps.vault === null) return 'bridge state unavailable';
+  return '';
+};
+
+const keepBridge = patch => {
+  _bridgeCaps = Object.freeze({..._bridgeCaps, ...patch});
+  renderCapacity();
+  validateForm();
+};
+
+const refreshVaultPause = async () =>
+  keepBridge({vault: _octraAddr ? await readVaultPause().catch(() => null) : null});
+
 const renderCapacity = () => {
   const mode = _dir === 'o2e' ? 'mint' : 'burn';
   const cap = capFor(_dir);
   $('capacity-label').textContent = 'ethereum ' + mode + ' left today';
+  if (_bridgeCaps.paused === true || _bridgeCaps.vault === true) {
+    $('capacity-value').textContent = 'paused';
+    $('capacity-tx').textContent = bridgePause();
+    $('capacity-meter').style.width = '0';
+    return;
+  }
   if (_bridgeCaps.status !== 'ready' || !cap) {
     $('capacity-value').textContent = _bridgeCaps.status === 'loading' ? 'loading...' : 'unavailable';
     $('capacity-tx').textContent = 'per tx: -';
@@ -145,15 +173,12 @@ const refreshBridgeCapacity = async () => {
   if (_capRequest) return _capRequest;
   _capRequest = readBridgeCaps()
     .then(state => {
-      _bridgeCaps = state;
-      renderCapacity();
-      validateForm();
+      keepBridge(state);
+      refreshVaultPause();
       return true;
     })
     .catch(() => {
-      _bridgeCaps = Object.freeze({status: 'error', mint: null, burn: null});
-      renderCapacity();
-      validateForm();
+      keepBridge({status: 'error', paused: null, mint: null, burn: null});
       return false;
     })
     .finally(() => {
@@ -212,6 +237,10 @@ async function connectOctra() {
     var st = await wcli('GET', '/wallet/status');
     if (!st.loaded) { showStatus('err', 'unlock your wallet in webcli first'); return; }
     var info = await wcli('GET', '/wallet');
+    if (info.chain_id !== 'octra-mainnet' || (info.signing_domain || info.chain_id) !== 'octra-mainnet') {
+      showStatus('err', 'the bridge works only on octra-mainnet, switch the network in webcli settings');
+      return;
+    }
     pinLoaded(info);
     _octraAddr = info.address;
     $('octra-addr').textContent = _octraAddr.substring(0, 12) + '...' + _octraAddr.slice(-4);
@@ -220,7 +249,7 @@ async function connectOctra() {
     $('octra-connect-btn').textContent = 'connected';
     $('octra-connect-btn').classList.add('connected');
     await refreshBalances();
-    validateForm();
+    await refreshVaultPause();
   } catch(e) { showStatus('err', 'cannot connect to webcli'); }
 }
 
@@ -299,6 +328,14 @@ async function switchToEthereumMainnet() {
   const chainId = await detectChainId();
   return chainId === MAINNET_CHAIN_ID;
 }
+
+const sendOnMainnet = async tx => {
+  if (await detectChainId() !== MAINNET_CHAIN_ID) {
+    updateChainBadge();
+    throw new Error('wallet is not on Ethereum Mainnet, nothing was sent. switch to Ethereum Mainnet and try again');
+  }
+  return _ethProvider.request({ method: 'eth_sendTransaction', params: [{ ...tx, chainId: MAINNET_CHAIN_ID }] });
+};
 
 async function ensureCorrectChain() {
   if (!_ethProvider) { showStatus('err', 'connect metamask first'); return false; }
@@ -435,6 +472,8 @@ function validateForm() {
   const amount = parseAmount(amtStr);
   $('output-val').textContent = amount && amount.raw > 0n ? addCommas(amount.text) : '0';
   if (!_octraAddr || !_ethAddr) { btn.disabled = true; btn.textContent = 'connect both wallets'; return; }
+  const paused = bridgePause();
+  if (paused) { btn.disabled = true; btn.textContent = paused; return; }
   if (!amount || amount.raw <= 0n) { btn.disabled = true; btn.textContent = 'enter valid amount'; return; }
   const rawAmt = amount.raw;
   const capacityError = capError(rawAmt);
@@ -466,6 +505,9 @@ async function doBridge() {
   if (_bridgePending) return;
   if (!await ensureCorrectChain()) return;
   await refreshBridgeCapacity();
+  await refreshVaultPause();
+  const paused = bridgePause();
+  if (paused) { showStatus('err', paused); return; }
   const amt = $('bridge-amount').value.trim();
   const recip = $('recipient').value.trim();
   const amount = parseAmount(amt);
@@ -577,7 +619,7 @@ async function doForward() {
 
     var epochId = receipt.epoch || 0;
     if (!epochId) {
-      var txInfo = await wcli('GET', '/transaction?hash=' + r.tx_hash);
+      const txInfo = await wcli('GET', '/tx?hash=' + r.tx_hash);
       epochId = txInfo.epoch || 0;
     }
 
@@ -698,10 +740,7 @@ async function doClaim() {
 
     if (claimBtn) { claimBtn.textContent = 'submitting to metamask...'; }
     var gas = await getSafeGas();
-    claimTx = await _ethProvider.request({
-      method: 'eth_sendTransaction',
-      params: [{ from: _ethAddr, to: ETH_BRIDGE, data: c.calldata, gas: '0x60000', maxFeePerGas: gas.maxFeePerGas, maxPriorityFeePerGas: gas.maxPriorityFeePerGas }]
-    });
+    claimTx = await sendOnMainnet({ from: _ethAddr, to: ETH_BRIDGE, data: c.calldata, gas: '0x60000', maxFeePerGas: gas.maxFeePerGas, maxPriorityFeePerGas: gas.maxPriorityFeePerGas });
   } catch(e) {
     if (claimBtn) { claimBtn.disabled = false; claimBtn.textContent = 'claim on ethereum (retry)'; }
     showStatus('err', 'claim cancelled or rejected. click button to try again.');
@@ -910,7 +949,7 @@ async function historyCheckOne(entry) {
   if (entry.direction === 'e2o') return historyCheckE2o(entry);
   if (!entry.epoch && entry.lock_tx_hash) {
     try {
-      var txi = await wcli('GET', '/transaction?hash=' + entry.lock_tx_hash);
+      const txi = await wcli('GET', '/tx?hash=' + entry.lock_tx_hash);
       if (txi && txi.epoch) {
         historyUpdate(entry.id, {epoch: txi.epoch});
         entry.epoch = txi.epoch;
@@ -1041,7 +1080,7 @@ async function historyClaim(id) {
     var gasFees = await getSafeGas();
     var txReq = {from:_ethAddr, to:ETH_BRIDGE, data:claimData.calldata};
     for (var k in gasFees) txReq[k] = gasFees[k];
-    var txHash = await _ethProvider.request({method:'eth_sendTransaction', params:[txReq]});
+    const txHash = await sendOnMainnet(txReq);
     historyUpdate(id, {claim_tx_hash:txHash});
     showStatus('info', 'tx submitted: <a href="https://etherscan.io/tx/' + txHash + '" target="_blank" style="color:#3B567F">' + txHash.slice(0,10) + '...</a>');
     var receipt = await waitForReceipt(txHash, 300000);
@@ -1284,10 +1323,7 @@ async function doReverse() {
   try {
     var gas1 = await getSafeGas();
     var approveData = '0x095ea7b3' + ETH_BRIDGE.substring(2).toLowerCase().padStart(64, '0') + BigInt(rawAmt).toString(16).padStart(64, '0');
-    var approveTx = await _ethProvider.request({
-      method: 'eth_sendTransaction',
-      params: [{ from: _ethAddr, to: WOCT_ADDR, data: approveData, gas: '0x30000', maxFeePerGas: gas1.maxFeePerGas, maxPriorityFeePerGas: gas1.maxPriorityFeePerGas }]
-    });
+    const approveTx = await sendOnMainnet({ from: _ethAddr, to: WOCT_ADDR, data: approveData, gas: '0x30000', maxFeePerGas: gas1.maxFeePerGas, maxPriorityFeePerGas: gas1.maxPriorityFeePerGas });
     var approveReceipt = await waitForReceipt(approveTx, 300000);
     if (!approveReceipt || approveReceipt.status !== '0x1') {
       showStatus('err', 'approve tx failed or dropped. your wOCT is still in the wallet - try again.');
@@ -1301,10 +1337,7 @@ async function doReverse() {
     var burnSig = '0xe3e3aed0';
     var encoded = abiEncodeStringUint(recip, rawAmt);
     var burnData = burnSig + encoded;
-    var burnTx = await _ethProvider.request({
-      method: 'eth_sendTransaction',
-      params: [{ from: _ethAddr, to: ETH_BRIDGE, data: burnData, gas: '0x40000', maxFeePerGas: gas2.maxFeePerGas, maxPriorityFeePerGas: gas2.maxPriorityFeePerGas }]
-    });
+    const burnTx = await sendOnMainnet({ from: _ethAddr, to: ETH_BRIDGE, data: burnData, gas: '0x40000', maxFeePerGas: gas2.maxFeePerGas, maxPriorityFeePerGas: gas2.maxPriorityFeePerGas });
     burnHistoryId = 'burn_' + burnTx.slice(2, 10) + '_' + Date.now();
     historyAdd({
       id: burnHistoryId,

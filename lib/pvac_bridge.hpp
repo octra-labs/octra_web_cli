@@ -189,6 +189,14 @@ public:
         }
     }
 
+    std::optional<int64_t> historical_owner_display(const std::string& text) {
+        std::unique_ptr<void, decltype(&pvac_free_cipher)> cipher(decode_balance(text), &pvac_free_cipher);
+        int64_t amount = 0;
+        if (!cipher || !pvac_owner_display_i64(pk_, sk_, cipher.get(), &amount)
+            || amount < 0 || amount > max_balance_raw_) return std::nullopt;
+        return amount;
+    }
+
     bool try_get_legacy_v1_balance(const std::string& cipher_str,
                                    const std::string& pubkey_b64,
                                    int64_t& value) {

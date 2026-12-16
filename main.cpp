@@ -15,6 +15,7 @@
 #include <thread>
 #include <future>
 #include <atomic>
+#include <random>
 #include <chrono>
 #include <optional>
 #include <unordered_map>
@@ -61,14 +62,22 @@ extern "C" {
 #include "lib/pvac_tx_state.hpp"
 #include "lib/proxy_http.hpp"
 #include "lib/circle_input.hpp"
+#include "lib/circle_deploy.hpp"
 #include "lib/program_args.hpp"
+#include "lib/call_estimate.hpp"
+#include "lib/network_settings.hpp"
 #include "lib/display_values.hpp"
 #include "lib/token_wire.hpp"
 #include "lib/asset_mime.hpp"
 #include "lib/pin_guard.hpp"
 #include "lib/program_cli_app.hpp"
+#include "lib/program_rpc_value.hpp"
+#include "lib/program_web_package.hpp"
+#include "lib/program_create.hpp"
+#include "lib/circle_relay.hpp"
 #include "lib/stealth_scan.hpp"
 #include "lib/tx_builder.hpp"
+#include "lib/tx_signing.hpp"
 #include "lib/pvac_bridge.hpp"
 #include "lib/pvac_pubkeys.hpp"
 #include "lib/pvac_migration.hpp"
@@ -80,6 +89,7 @@ extern "C" {
 #include "lib/resource_compute_intent.hpp"
 #include "lib/stealth.hpp"
 #include "lib/txcache.hpp"
+#include "lib/public_history.hpp"
 #include "lib/tx_journal.hpp"
 #include "lib/staging_view.hpp"
 
@@ -89,7 +99,18 @@ static octra::Wallet g_wallet;
 static octra::RpcClient g_rpc;
 static octra::PvacBridge g_pvac;
 static std::mutex g_mtx;
+static std::shared_mutex g_network_mtx;
 static std::shared_mutex g_pvac_lifetime_mtx;
+
+using NetworkSettings = octra::NetworkSettings;
+
+static NetworkSettings network_snapshot() {
+    return octra::network_snapshot(g_wallet, g_network_mtx);
+}
+
+static NetworkSettings network_snapshot_write() {
+    return octra::network_snapshot_write(g_wallet);
+}
 static std::atomic<unsigned> g_wallet_writers{0};
 static octra::circle_verifier_policy::Lane g_circle_verifier_lane;
 static bool g_pvac_confirmed = false;
@@ -127,6 +148,7 @@ static std::string g_wallet_path = "data/wallet.oct";
 static octra::SessionPin g_pin_session;
 static octra::PinAttempts g_pin_attempts;
 static TxCache g_txcache;
+static auto& g_public_history = *new octra::public_history::Store();
 static TxJournal g_own_history;
 static uint64_t g_own_token = 0;
 static std::string g_own_rpc;
@@ -259,7 +281,7 @@ struct WalletRead {
     }
 
     void check() const {
-        if (!g_wallet_loaded || g_wallet.addr != addr || g_wallet.rpc_url != url
+        if (!g_wallet_loaded || g_wallet.addr != addr || network_snapshot().rpc_url != url
             || g_wallet_generation != generation)
             throw octra::WalletSessionError("wallet changed during read");
     }
@@ -268,7 +290,8 @@ struct WalletRead {
 static WalletRead wallet_read(const httplib::Request* request = nullptr) {
     std::lock_guard<std::mutex> lock(g_mtx);
     if (!g_wallet_loaded) throw octra::WalletSessionError("wallet locked");
-    const WalletRead read{g_wallet.addr, g_wallet.rpc_url, g_wallet_generation};
+    const auto network = network_snapshot();
+    const WalletRead read{g_wallet.addr, network.rpc_url, g_wallet_generation};
     if (request) read.check_request(*request);
     return read;
 }
@@ -281,7 +304,7 @@ static std::optional<std::vector<uint8_t>> pk_cache_get(const std::string& addr)
 }
 
 static std::string current_public_rpc_url() {
-    if (g_wallet_loaded) return g_wallet.rpc_url;
+    if (g_wallet_loaded) return network_snapshot().rpc_url;
     const char* env_rpc = std::getenv("OCTRA_RPC_URL");
     if (env_rpc && *env_rpc) return env_rpc;
     return "http://127.0.0.1:8080";
@@ -373,6 +396,34 @@ static void handle_signal(int) {
 static double now_ts() {
     auto d = std::chrono::system_clock::now().time_since_epoch();
     return std::chrono::duration<double>(d).count();
+}
+
+struct OctPrice {
+    std::string explorer;
+    double at = 0;
+    json usd = nullptr;
+};
+
+static std::mutex g_price_mtx;
+static OctPrice g_price;
+
+static json oct_price(const std::string& explorer) {
+    {
+        std::lock_guard<std::mutex> lock(g_price_mtx);
+        if (g_price.explorer == explorer && now_ts() - g_price.at < (g_price.usd.is_null() ? 60.0 : 300.0))
+            return g_price.usd;
+    }
+    json usd = nullptr;
+    const auto reply = octra::proxy_http(explorer, "/price.json", "", "GET");
+    const auto parsed = reply.error.empty() ? json::parse(reply.body, nullptr, false) : json();
+    const json::json_pointer at("/octra/usd");
+    if (parsed.is_object() && parsed.contains(at) && parsed.at(at).is_number()) {
+        const double value = parsed.at(at).get<double>();
+        if (std::isfinite(value) && value > 0 && value < 1e9) usd = value;
+    }
+    std::lock_guard<std::mutex> lock(g_price_mtx);
+    g_price = {explorer, now_ts(), usd};
+    return usd;
 }
 
 static bool pvac_local_self_check_enabled() {
@@ -569,6 +620,20 @@ static bool valid_utf8(const std::string& s) {
     return true;
 }
 
+static bool path_control_free(const std::string& path) {
+    for (size_t i = 0; i < path.size(); i++) {
+        const auto c = static_cast<unsigned char>(path[i]);
+        const auto next = i + 1 < path.size() ? static_cast<unsigned char>(path[i + 1]) : 0;
+        const auto third = i + 2 < path.size() ? static_cast<unsigned char>(path[i + 2]) : 0;
+        const bool c1 = c == 0xc2 && next >= 0x80 && next <= 0x9f;
+        const bool marks = c == 0xe2 && next == 0x80
+            && (third == 0x8e || third == 0x8f || (third >= 0xa8 && third <= 0xae));
+        const bool isolates = c == 0xe2 && next == 0x81 && third >= 0xa6 && third <= 0xa9;
+        if (c < 0x20 || c == 0x7f || c1 || marks || isolates) return false;
+    }
+    return true;
+}
+
 static bool circle_asset_path(const std::string& raw_path, std::string& out, std::string& error) {
     std::string decoded;
     const std::string initial = raw_path.empty() ? "/" : raw_path;
@@ -594,6 +659,10 @@ static bool circle_asset_path(const std::string& raw_path, std::string& out, std
     }
     if (!valid_utf8(decoded)) {
         error = "path is not valid utf-8";
+        return false;
+    }
+    if (!path_control_free(decoded)) {
+        error = "path contains control characters";
         return false;
     }
     std::string with_slash =
@@ -831,15 +900,15 @@ static uint64_t own_history_open(const std::string& addr, uint64_t generation, b
         std::lock_guard<std::mutex> lock(g_mtx);
         if (!g_wallet_loaded || g_wallet.addr != addr || g_wallet_generation != generation)
             throw octra::RpcStateError("history wallet changed");
-        if (!online && g_own_rpc == g_wallet.rpc_url && g_own_history.is_open(g_own_token))
+        if (!online && g_own_rpc == network_snapshot().rpc_url && g_own_history.is_open(g_own_token))
             return g_own_token;
-        url = g_wallet.rpc_url;
+        url = network_snapshot().rpc_url;
     }
     octra::RpcClient rpc(url);
     const auto check = [&] {
         std::lock_guard<std::mutex> lock(g_mtx);
         if (!g_wallet_loaded || g_wallet.addr != addr || g_wallet_generation != generation
-            || g_wallet.rpc_url != url) throw octra::RpcStateError("history wallet changed");
+            || network_snapshot().rpc_url != url) throw octra::RpcStateError("history wallet changed");
     };
     check();
     const auto runtime = rpc.call("octra_runtimeVersion", json::array(), online ? 15 : 5);
@@ -852,7 +921,7 @@ static uint64_t own_history_open(const std::string& addr, uint64_t generation, b
         throw octra::RpcStateError("history network identity unavailable");
     std::lock_guard<std::mutex> lock(g_mtx);
     if (!g_wallet_loaded || g_wallet.addr != addr || g_wallet_generation != generation
-        || g_wallet.rpc_url != url) throw octra::RpcStateError("history wallet changed");
+        || network_snapshot().rpc_url != url) throw octra::RpcStateError("history wallet changed");
     std::memcpy(seed.data(), g_wallet.sk, 64);
     chain = TxJournal::network("data/history", addr, url, seed.data(), chain);
     if (chain.empty()) throw octra::RpcStateError("history network identity unavailable");
@@ -893,7 +962,7 @@ static json wallet_staging(const WalletRead* identity = nullptr) {
         if (identity) identity->check();
         if (!g_wallet_loaded) return octra::staging_status(json(), "");
         addr = g_wallet.addr;
-        url = g_wallet.rpc_url;
+        url = network_snapshot().rpc_url;
         generation = g_wallet_generation;
     }
     octra::RpcClient rpc(url);
@@ -906,7 +975,7 @@ static json wallet_staging(const WalletRead* identity = nullptr) {
             const auto token = own_history_open(addr, generation);
             std::lock_guard<std::mutex> lock(g_mtx);
             if (!g_wallet_loaded || g_wallet.addr != addr || g_wallet_generation != generation
-                || g_wallet.rpc_url != url || token != g_own_token)
+                || network_snapshot().rpc_url != url || token != g_own_token)
                 return octra::staging_status(json(), addr);
             for (const auto& tx : reply.result["transactions"]) {
                 if (!tx.is_object() || !tx.contains("hash") || !tx["hash"].is_string()) continue;
@@ -929,7 +998,7 @@ static void refresh_own_rows(const std::string& addr, uint64_t generation, json&
         if (!g_wallet_loaded || g_wallet.addr != addr || g_wallet_generation != generation
             || token != g_own_token)
             throw octra::RpcStateError("history wallet changed");
-        url = g_wallet.rpc_url;
+        url = network_snapshot().rpc_url;
     }
     std::vector<std::string> methods;
     std::vector<json> params;
@@ -956,7 +1025,7 @@ static void refresh_own_rows(const std::string& addr, uint64_t generation, json&
     }
     std::lock_guard<std::mutex> lock(g_mtx);
     if (!g_wallet_loaded || g_wallet.addr != addr || g_wallet_generation != generation
-        || g_own_token != token || g_wallet.rpc_url != url)
+        || g_own_token != token || network_snapshot().rpc_url != url)
         throw octra::RpcStateError("history wallet changed");
     for (size_t i = 0; i < replies.size() && i < positions.size(); ++i) {
         const auto& reply = replies[i];
@@ -1023,13 +1092,13 @@ static bool refresh_history_rows(const std::string& addr, json& txs, uint64_t ge
         if (!g_wallet_loaded || g_wallet.addr != addr
             || (generation != 0 && generation != g_wallet_generation)) return false;
         generation = g_wallet_generation;
-        url = g_wallet.rpc_url;
+        url = network_snapshot().rpc_url;
     }
     octra::RpcClient rpc(url);
     const auto results = rpc.call_batch(methods, params_list, 10);
     std::lock_guard<std::mutex> lock(g_mtx);
     if (!g_wallet_loaded || g_wallet.addr != addr || generation != g_wallet_generation
-        || url != g_wallet.rpc_url) return false;
+        || url != network_snapshot().rpc_url) return false;
     bool changed = false;
     for (size_t i = 0; i < results.size() && i < positions.size(); ++i) {
         if (!results[i].ok || !results[i].result.is_object()) continue;
@@ -1135,7 +1204,21 @@ static void token_history_runtime_clear_all() {
     g_token_history_runtime.clear();
 }
 
+static octra::TxProfile current_tx_profile() {
+    const auto network = network_snapshot();
+    const auto profile = octra::tx_profile(network.chain_id, network.signing_domain);
+    octra::validate_tx_settings(profile);
+    return profile;
+}
+
+static std::string effective_signing_domain(const NetworkSettings& network) {
+    if (network.chain_id.empty()) return {};
+    return octra::tx_signing_domain(octra::tx_profile(network.chain_id, network.signing_domain));
+}
+
 static std::string parse_ou(const json& body, const std::string& default_ou) {
+    if (body.contains("vm_budget") || body.contains("max_fee"))
+        throw octra::TxInputError("use a Program fee order instead of exact OU");
     std::string val = body.value("ou", "");
     if (val.empty()) val = body.value("fee", "");
     if (val.empty()) val = default_ou;
@@ -1149,6 +1232,21 @@ static std::string parse_ou(const json& body, const std::string& default_ou) {
         throw octra::TxInputError("transaction fee is out of range");
     }
     throw octra::TxInputError("transaction fee must be positive");
+}
+
+static std::optional<octra::FeeLimits> program_limits(const json& body, bool program) {
+    if (!body.contains("vm_budget") && !body.contains("max_fee")) return std::nullopt;
+    if (!program || body.contains("ou") || body.contains("fee"))
+        throw octra::TxInputError("Program fee order cannot include exact OU or another operation");
+    auto term = [&](const char* key) {
+        if (!body.contains(key) || !body[key].is_string()) throw octra::TxInputError("Program fee order needs both decimal terms");
+        const auto& raw = body[key].get_ref<const std::string&>();
+        if (raw.size() > 1024 || octra::fee_term(raw) != raw || raw == "0")
+            throw octra::TxInputError("Program fee terms must be positive integers without leading zeros");
+        return raw;
+    };
+    const auto cap = term("max_fee");
+    return octra::FeeLimits{parse_ou(json{{"ou", cap}}, ""), term("vm_budget")};
 }
 
 static std::string recommended_ou_for_op(const std::string& op, const std::string& default_ou) {
@@ -1170,6 +1268,121 @@ static std::string recommended_ou_for_op(const std::string& op, const std::strin
     return default_ou;
 }
 
+static std::string metadata_ou(const std::string& op, const std::string& minimum) {
+    const auto reply = g_rpc.call("octra_recommendedFee", json::array({op}), 10);
+    const auto quote = reply.ok ? octra::fee_quote(reply.result) : json(nullptr);
+    if (quote.is_null() || (reply.result.contains("lane") && reply.result["lane"] != "circle_metadata")) return minimum;
+    const auto chosen = quote["recommended"].get<std::string>();
+    return std::stoll(chosen) < std::stoll(minimum) ? minimum : chosen;
+}
+
+static json circle_metadata_quote(const std::string& op) {
+    const auto reply = g_rpc.call("octra_recommendedFee", json::array({op}), 10);
+    const auto quote = reply.ok ? octra::fee_quote(reply.result) : json(nullptr);
+    if (quote.is_null() || (reply.result.contains("lane") && reply.result["lane"] != "circle_metadata"))
+        throw octra::RpcStateError("circle fee unavailable");
+    return quote;
+}
+
+static json circle_call_quote() {
+    const auto reply = g_rpc.call("octra_recommendedFee", json::array({"circle_call"}), 10);
+    const auto quote = reply.ok ? octra::fee_quote(reply.result) : json(nullptr);
+    if (quote.is_null() || (reply.result.contains("lane") && reply.result["lane"] != "circle_compute"))
+        throw octra::RpcStateError("circle call fee unavailable");
+    return quote;
+}
+
+static json measure_call(
+    const std::string& circle_id,
+    const std::string& address,
+    const std::string& method,
+    const std::string& params,
+    const std::string& amount) {
+    const bool circle = !circle_id.empty();
+    const auto& target = circle ? circle_id : address;
+    if (!octra::program_args(params))
+        return {{"ok", false}, {"status", 400}, {"error", "invalid program params"}};
+    auto reply = circle
+        ? g_rpc.call("octra_circleInfo", json::array({target, "call_work", method, params, g_wallet.addr, amount}), 10)
+        : g_rpc.call("octra_programInfo", json::array({target, "call_work", method, params, g_wallet.addr, amount}), 10);
+    if (!reply.ok) {
+        auto reason = reply.error.empty() ? "Call work estimate is unavailable" : reply.error;
+        if (reply.code == 110 && reason.find("work estimate needs a node outside the validator set") != std::string::npos)
+            reason = "use a non-validator RPC: " + reason;
+        return {
+            {"ok", false},
+            {"status", reply.code == 118 ? 409 : reply.code == 110 ? 503 : 502},
+            {"error", reason},
+            {"code", reply.code}
+        };
+    }
+    auto checked = octra::inspect_call_estimate(reply.result, target, method, g_wallet.addr, amount, circle);
+    if (!checked.ok) return {{"ok", false}, {"status", 502}, {"error", checked.error}};
+    return {{"ok", true}, {"estimate", checked.value}};
+}
+
+static std::optional<std::string> prepare_call_fee(
+    const nlohmann::json& body,
+    const std::string& circle_id,
+    const std::string& address,
+    const std::string& method,
+    const std::string& params,
+    const std::string& amount,
+    httplib::Response& res,
+    bool* estimate_warning = nullptr) {
+    const bool explicit_ou = (body.contains("ou") && body["ou"].is_string()
+        && !body["ou"].get_ref<const std::string&>().empty())
+        || (body.contains("fee") && body["fee"].is_string()
+            && !body["fee"].get_ref<const std::string&>().empty());
+    if (explicit_ou) parse_ou(body, "");
+    const auto measured = measure_call(circle_id, address, method, params, amount);
+    if (!measured.value("ok", false)) {
+        if (measured.value("code", 0) == 110 && explicit_ou) {
+            if (estimate_warning) *estimate_warning = true;
+            return parse_ou(body, "");
+        }
+        res.status = measured.value("status", 502);
+        res.set_content(measured.dump(), "application/json");
+        return std::nullopt;
+    }
+    const auto& estimate = measured["estimate"];
+    const auto& needed = estimate["ou_needed"].get_ref<const std::string&>();
+    const auto& root = estimate["parent_root"].get_ref<const std::string&>();
+    for (const char* field : {"estimate_parent_root", "estimate_ou_needed", "ou", "fee"}) {
+        if (body.contains(field) && !body[field].is_string()) {
+            res.status = 400;
+            res.set_content(err_json("Invalid confirmed call fee or estimate").dump(), "application/json");
+            return std::nullopt;
+        }
+    }
+    const auto previous_root = body.value("estimate_parent_root", "");
+    const auto previous_needed = body.value("estimate_ou_needed", "");
+    const auto selected = body.contains("ou") ? body.value("ou", "") : body.value("fee", "");
+    const auto decision = octra::decide_call_fee(needed, root, previous_root, previous_needed, selected);
+    if (decision.state == octra::CallFeeState::invalid) {
+        res.status = 400;
+        res.set_content(err_json("Invalid confirmed call fee or estimate").dump(), "application/json");
+        return std::nullopt;
+    }
+    if (decision.state == octra::CallFeeState::increase) {
+        res.status = 409;
+        auto error = err_json("Call cost increased, confirm the new estimate before signing");
+        error["call_estimate"] = estimate;
+        error["ou_needed"] = needed;
+        res.set_content(error.dump(), "application/json");
+        return std::nullopt;
+    }
+    if (decision.state == octra::CallFeeState::below) {
+        res.status = 400;
+        auto error = err_json("selected " + selected + " OU is below ou_needed " + needed
+            + " OU, the transaction was not sent");
+        error["ou_needed"] = needed;
+        res.set_content(error.dump(), "application/json");
+        return std::nullopt;
+    }
+    return parse_ou(body, needed);
+}
+
 static int64_t program_deploy_base_ou(size_t payload_size) {
     return 200000 + static_cast<int64_t>(
         ((payload_size + 1023) / 1024) * 1000);
@@ -1179,7 +1392,12 @@ static int64_t multi_exec_min_ou(size_t call_count) {
     return 1000 + static_cast<int64_t>(1000 * std::max<size_t>(1, call_count));
 }
 
-static int64_t program_deploy_required_ou(const std::string& payload) {
+struct ProgramDeployQuote {
+    int64_t minimum;
+    std::string work_cap;
+};
+
+static ProgramDeployQuote program_deploy_quote(const std::string& payload, octra::TxFormat format) {
     const int64_t base = program_deploy_base_ou(payload.size());
     json hint = {
         {"encrypted_data_len", payload.size()}
@@ -1188,23 +1406,145 @@ static int64_t program_deploy_required_ou(const std::string& payload) {
         "octra_recommendedFee",
         json::array({"program_deploy", hint}),
         10);
-    if (!r.ok || !r.result.is_object() || !r.result.contains("minimum"))
-        return base;
-    try {
-        std::string value = r.result["minimum"].is_string()
-            ? r.result["minimum"].get<std::string>()
-            : r.result["minimum"].dump();
-        size_t pos = 0;
-        const int64_t parsed = std::stoll(value, &pos);
-        if (pos != value.size()) return base;
-        if (parsed != base && parsed != base * 2 && parsed != base * 5)
-            return base;
-        if (!octra::pvac_upgrade_policy::fee_allowed(parsed))
-            return base;
-        return parsed;
-    } catch (...) {
-        return base;
+    const bool scoped = format == octra::TxFormat::opening;
+    if (r.ok && r.result.is_object() && r.result.contains("minimum")
+        && (!r.result.contains("lane") || r.result["lane"] == "program_deploy")) {
+        const auto text = octra::decimal_text(r.result["minimum"], 8);
+        if (!text.empty()) {
+            const auto required = std::stoll(text);
+            if (required >= base && octra::pvac_upgrade_policy::fee_allowed(required)
+                && (scoped || required == base || required == base * 2 || required == base * 5)) {
+                const auto cap = octra::decimal_text(r.result.value("work_cap", json()), 20);
+                const bool offered = r.result.value("charge", json()) == "signed" && cap != "0";
+                return {required, offered ? cap : ""};
+            }
+        }
     }
+    if (scoped) throw octra::RpcStateError("Program package fee unavailable");
+    return {base, ""};
+}
+
+static int64_t program_deploy_required_ou(const std::string& payload, octra::TxFormat format) {
+    return program_deploy_quote(payload, format).minimum;
+}
+
+static void append_program_verification(json& compiled, const json& result, const std::string& body) {
+    compiled["verification_matched"] = false;
+    if (!result.contains("verification") || !result["verification"].is_object()) return;
+    const auto certified = [&](const std::string& text) {
+        return octra::sha256_hex(text) == compiled["certificate"]["verification_hash"];
+    };
+    if (result.contains("verification_text") && result["verification_text"].is_string()) {
+        try {
+            const auto& text = result["verification_text"].get_ref<const std::string&>();
+            const auto parsed = json::parse(text);
+            if (parsed.is_object() && certified(text)) {
+                compiled["verification"] = parsed;
+                compiled["verification_matched"] = true;
+                return;
+            }
+        } catch (...) {}
+    }
+    compiled["verification"] = result["verification"];
+    try {
+        const auto report = nlohmann::ordered_json::parse(body).at("result").at("verification");
+        std::string text;
+        for (const char c : report.dump()) text += c == '\x7f' ? std::string("\\u007f") : std::string(1, c);
+        compiled["verification_matched"] = report.is_object() && certified(text);
+    } catch (...) {}
+}
+
+static void append_program_offer(json& compiled, const json& result) {
+    if (!result.contains("deploy_payload")) return;
+    const auto& payload = result.at("deploy_payload").get_ref<const std::string&>();
+    compiled["deploy_payload"] = payload;
+    const auto network = network_snapshot();
+    try {
+        const auto quote = program_deploy_quote(payload, octra::TxFormat::opening);
+        compiled["program_min_ou"] = std::to_string(quote.minimum);
+        compiled["program_work_cap"] = network.chain_id != octra::devnet_network.chain
+            && !quote.work_cap.empty() ? json(quote.work_cap) : json(nullptr);
+    } catch (const octra::RpcStateError&) {
+        compiled["program_min_ou"] = nullptr;
+        compiled["program_work_cap"] = nullptr;
+    }
+}
+
+static json abi_call(const std::string& address, const std::string& method) {
+    const auto reply = g_rpc.contract_abi(address);
+    if (!reply.ok || !reply.result.is_object() || !reply.result.contains("abi") || !reply.result["abi"].is_object())
+        throw octra::RpcStateError("cannot read the target Program ABI for " + address);
+    const auto& abi = reply.result["abi"];
+    if (!abi.contains("functions") || !abi["functions"].is_array())
+        throw octra::RpcStateError("target Program ABI has no methods: " + address);
+    json found;
+    for (const auto& item : abi["functions"]) {
+        if (!item.is_object() || item.value("name", "") != method) continue;
+        if (!found.is_null()) throw octra::TxInputError("target Program method is ambiguous: " + method);
+        found = item;
+    }
+    if (found.is_null() || !found.contains("inputs") || !found["inputs"].is_array()
+        || !found.contains("output") || !found["output"].is_string())
+        throw octra::TxInputError("target Program has no method " + method + ": " + address);
+    for (const auto& kind : found["inputs"])
+        if (!kind.is_string()) throw octra::RpcStateError("target Program ABI input kind is invalid");
+    return {{"address", address}, {"method", method}, {"inputs", found["inputs"]}, {"output", found["output"]}};
+}
+
+static json linked_call_request(const json& item) {
+    if (!item.is_object() || !item.contains("address") || !item["address"].is_string()
+        || !octra::program_cli::valid_address(item["address"].get<std::string>())
+        || !item.contains("method") || !item["method"].is_string() || item["method"].get<std::string>().empty())
+        throw octra::TxInputError("each linked call needs a Program address and method");
+    const auto address = item["address"].get<std::string>();
+    const auto method = item["method"].get<std::string>();
+    if (item.contains("target_package")) {
+        if (!item["target_package"].is_string() || item.contains("inputs") || item.contains("output"))
+            throw octra::TxInputError("target_package must be text without inputs or output");
+        return {{"address", address}, {"method", method}, {"target_package", item["target_package"]}};
+    }
+    if (!item.contains("inputs") && !item.contains("output")) return abi_call(address, method);
+    if (!item.contains("inputs") || !item["inputs"].is_array() || !item.contains("output") || !item["output"].is_string())
+        throw octra::TxInputError("linked call inputs must be a list of kinds with an output kind");
+    for (const auto& kind : item["inputs"])
+        if (!kind.is_string() || kind.get<std::string>().empty())
+            throw octra::TxInputError("linked call inputs must be a list of kinds with an output kind");
+    return {{"address", address}, {"method", method}, {"inputs", item["inputs"]}, {"output", item["output"]}};
+}
+
+static json linked_compile(const json& body, const octra::program_cli::SourceBundle& sources) {
+    const auto& requested = body["calls"];
+    if (!requested.is_array() || requested.empty() || requested.size() > 1024)
+        throw octra::TxInputError("calls must be a list of linked Program calls");
+    if (sources.files.size() != 1)
+        throw octra::TxInputError("linked Program calls need one main.aml source");
+    auto calls = json::array();
+    for (const auto& item : requested) calls.push_back(linked_call_request(item));
+    json request = {{"source", sources.main_source}};
+    if (calls.size() == 1 && calls[0].contains("target_package")) request.update(calls[0]);
+    else request["calls"] = calls;
+    const auto reply = g_rpc.call("octra_compileAml", json::array({request}), 30);
+    if (!reply.ok) throw octra::TxInputError("linked Program compile failed: " + reply.error);
+    if (!reply.result.is_object() || !reply.result.contains("deploy_payload"))
+        throw octra::TxInputError("linked Program calls are not active on this network");
+    const auto checked = octra::program_cli::inspect_linked_package(reply.result, sources);
+    if (!checked.ok) throw octra::TxInputError(checked.error);
+    if (checked.artifact.calls != calls)
+        throw octra::TxInputError("node linked different Program calls than requested");
+    json j;
+    j["bytecode"] = checked.artifact.envelope_b64;
+    j["program_envelope"] = checked.artifact.envelope_b64;
+    j["size"] = octra::base64_decode(checked.artifact.envelope_b64).size();
+    j["instructions"] = checked.artifact.instructions;
+    j["version"] = octra::compiler_version(checked.artifact.version);
+    j["certificate"] = checked.artifact.certificate;
+    j["linked_calls"] = calls;
+    j["linked_program"] = true;
+    j["verification_matched"] = false;
+    for (const char* key : {"ledger_root", "parent_epoch"})
+        if (reply.result.contains(key)) j[key] = reply.result[key];
+    append_program_offer(j, json{{"deploy_payload", checked.artifact.package_b64}});
+    return j;
 }
 
 static void clear_fee_cache() {
@@ -1391,10 +1731,83 @@ static BalanceInfo get_nonce_balance() {
     return get_nonce_balance_for(addr);
 }
 
-static void sign_tx_fields_for(octra::Transaction& tx, const std::string& pub_b64, const uint8_t sk[64]) {
-    std::string msg = octra::signing_json(tx);
-    tx.signature = octra::ed25519_sign_detached(
-        reinterpret_cast<const uint8_t*>(msg.data()), msg.size(), sk);
+static std::string key_switch_refusal(const octra::RpcResult& reply, const std::string& addr, bool required) {
+    const auto& status = reply.result;
+    if (reply.ok && status.is_object() && status.contains("key_switch_admitted")) {
+        if (status.value("address", json{}) != addr || !status["key_switch_admitted"].is_boolean())
+            return "network key switch permission is invalid";
+        if (!status["key_switch_admitted"].get<bool>()) return "network does not admit ordinary key switch";
+        return {};
+    }
+    return required ? "network key switch permission unavailable" : "";
+}
+
+static bool entry_offered(const octra::RpcResult& reply, const std::string& addr) {
+    const auto& row = reply.result;
+    if (!reply.ok || !row.is_object() || row.value("address", json{}) != addr
+        || !row.contains("wallet_entry") || !row["wallet_entry"].is_object()) return false;
+    const auto network = network_snapshot();
+    const auto domain = effective_signing_domain(network);
+    if (domain.empty()) return false;
+    const auto& entry = row["wallet_entry"];
+    return entry.value("chain_id", json{}) == network.chain_id
+        && entry.value("domain", json{}) == domain;
+}
+
+static bool wallet_renewal_offered(const octra::RpcResult& reply, const std::string& addr) {
+    const auto& status = reply.result;
+    return reply.ok && status.is_object() && status.value("address", json{}) == addr
+        && status.contains("key_switch_admitted") && status["key_switch_admitted"].is_boolean()
+        && !status["key_switch_admitted"].get<bool>() && !effective_signing_domain(network_snapshot()).empty();
+}
+
+static bool key_switch_plan_refused(json& plan, const octra::RpcResult& reply, const std::string& addr) {
+    const bool required = !network_snapshot().signing_domain.empty();
+    const auto reason = key_switch_refusal(reply, addr, required);
+    if (reason.empty()) return false;
+    plan["can_submit"] = false;
+    plan["mode"] = "blocked";
+    plan["reason"] = reason;
+    return true;
+}
+
+static void sign_tx_fields_for(octra::Transaction& tx, const std::string& pub_b64, const uint8_t sk[64],
+    const std::string& history_source = {}) {
+    const auto profile = current_tx_profile();
+    const auto runtime = g_rpc.call("octra_runtimeVersion", json::array(), 5);
+    if (!runtime.ok) throw octra::TxInputError("cannot verify transaction RPC network");
+    const bool opening = octra::tx_format(profile, runtime.result, false) == octra::TxFormat::opening;
+    if (tx.op_type == "program_deploy" && opening) {
+        const auto minimum = program_deploy_required_ou(tx.encrypted_data, octra::TxFormat::opening);
+        if (std::stoll(tx.ou) < minimum)
+            throw octra::TxInputError("Program package requires at least " + std::to_string(minimum) + " raw, confirm the new fee");
+    }
+    if (tx.op_type == "circle_call" && opening) {
+        const auto minimum = circle_call_quote().at("minimum").get<std::string>();
+        if (std::stoull(tx.ou) < std::stoull(minimum))
+            throw octra::TxInputError("circle call requires at least " + minimum + " raw, confirm the new fee");
+    }
+    if (tx.op_type == "key_switch") {
+        const auto reply = g_rpc.get_pvac_migration_status(tx.from, 8);
+        if (tx.message == "wallet_entry") {
+            if (tx.from != tx.to_ || tx.amount != "0" || !entry_offered(reply, tx.from))
+                throw octra::TxInputError("first wallet registration not available");
+        } else if (tx.message == "wallet_renewal") {
+            if (tx.from != tx.to_ || tx.amount != "0" || !wallet_renewal_offered(reply, tx.from))
+                throw octra::TxInputError("wallet renewal not available");
+        } else {
+            const auto reason = key_switch_refusal(reply, tx.from, !network_snapshot().signing_domain.empty());
+            if (!reason.empty()) throw octra::TxInputError(reason);
+        }
+    }
+    if (!history_source.empty()) {
+        const auto fresh = g_rpc.get_encrypted_balance(tx.from, octra::sign_balance_request(tx.from, sk), pub_b64);
+        if (!fresh.ok) throw octra::RpcStateError("cannot recheck historical balance before signing");
+        const auto& wire = fresh.result.at("cipher").get_ref<const std::string&>();
+        if (wire.size() > octra::wallet_cipher_limit || octra::sha256_hex(wire) != history_source)
+            throw octra::WalletSessionError("historical balance source changed before signing");
+    }
+    octra::sign_for_network(tx, sk, profile, runtime.result);
     tx.public_key = pub_b64;
 }
 
@@ -2010,7 +2423,7 @@ static bool circle_cell_proof_payload(const json& body,
     return true;
 }
 
-static json submit_tx(const octra::Transaction& tx) {
+static json exact_wire(const octra::Transaction& tx) {
     json j;
     j["from"] = tx.from;
     j["to_"] = tx.to_;
@@ -2023,8 +2436,14 @@ static json submit_tx(const octra::Transaction& tx) {
     if (!tx.op_type.empty()) j["op_type"] = tx.op_type;
     if (!tx.encrypted_data.empty()) j["encrypted_data"] = tx.encrypted_data;
     if (!tx.message.empty()) j["message"] = tx.message;
+    return j;
+}
+
+static json submit_wire(const octra::Transaction& tx, const json& j, const std::string& expected = {}) {
     auto r = g_rpc.submit_tx(j);
     if (!r.ok) return err_json(r.error);
+    if (!expected.empty() && (!r.result.is_object() || !r.result.contains("tx_hash") || r.result["tx_hash"] != expected))
+        return json{{"error", "RPC did not confirm this signed Program order"}, {"submitted_hash", expected}, {"status", "unconfirmed"}};
     json res;
     std::string tx_hash = r.result.value("tx_hash", "");
     res["tx_hash"] = tx_hash;
@@ -2056,8 +2475,35 @@ static json submit_tx(const octra::Transaction& tx) {
     return res;
 }
 
+static json submit_tx(const octra::Transaction& tx) {
+    return submit_wire(tx, exact_wire(tx));
+}
+
+static json submit_program(octra::Transaction& tx, const std::optional<octra::FeeLimits>& limits) {
+    if (!limits) {
+        sign_tx_fields(tx);
+        return submit_tx(tx);
+    }
+    const octra::RpcOnce once;
+    const auto profile = current_tx_profile();
+    const auto runtime = g_rpc.call("octra_runtimeVersion", json::array(), 5);
+    if (!runtime.ok) throw octra::RpcStateError("cannot verify transaction RPC network");
+    octra::tx_format(profile, runtime.result, true);
+    json work = {{"vm_budget", limits->vm_budget}};
+    if (tx.op_type == "call") work["to_"] = tx.to_;
+    const auto quoted = g_rpc.call("octra_recommendedFee", json::array({tx.op_type, work}), 10);
+    if (!quoted.ok && quoted.error.find("Program work price is not assigned") != std::string::npos)
+        throw octra::TxInputError("budgeted calls are not enabled on this network, send the call with an exact OU");
+    if (!quoted.ok) throw octra::RpcStateError("Program work price unavailable");
+    octra::check_program_offer(quoted.result, tx.op_type, *limits);
+    tx.public_key = g_wallet.pub_b64;
+    octra::sign_fee_fields(tx, *limits, g_wallet.sk, profile);
+    return submit_wire(tx, octra::build_tx_json(tx, &*limits), octra::tx_hash(tx, &*limits));
+}
+
 static json submit_tx_for_addr(const octra::Transaction& tx, const std::string& addr) {
     json j = octra::build_tx_json(tx);
+    const auto tx_hash = octra::tx_hash(tx);
     auto r = g_rpc.submit_tx(j);
     if (!r.ok) {
         fprintf(stderr, "event = submit op = %s status = failed error = %s\n",
@@ -2065,14 +2511,16 @@ static json submit_tx_for_addr(const octra::Transaction& tx, const std::string& 
             r.error.c_str());
         return err_json(r.error);
     }
+    if (!r.result.contains("tx_hash") || r.result["tx_hash"] != tx_hash)
+        return {{"status", "unconfirmed"}, {"submitted_hash", tx_hash},
+            {"error", "RPC did not confirm the signed transaction, check its hash before sending again: " + tx_hash}};
     json res;
-    std::string tx_hash = r.result.value("tx_hash", "");
     fprintf(stderr, "event = submit op = %s status = accepted\n",
         tx.op_type.empty() ? "standard" : tx.op_type.c_str());
     res["tx_hash"] = tx_hash;
     {
         std::lock_guard<std::mutex> lock(g_mtx);
-        if (!tx_hash.empty()) {
+        if (g_txcache.is_open()) {
             json cached;
             cached["hash"] = tx_hash;
             cached["from"] = tx.from;
@@ -2083,13 +2531,11 @@ static json submit_tx_for_addr(const octra::Transaction& tx, const std::string& 
             cached["timestamp"] = tx.timestamp;
             if (!tx.encrypted_data.empty()) cached["encrypted_data"] = tx.encrypted_data;
             if (!tx.message.empty()) cached["message"] = tx.message;
-            if (g_txcache.is_open()) {
-                bool known = g_txcache.has_tx(tx_hash);
-                g_txcache.store_tx(addr, cached);
-                if (!known) {
-                    int cached_total = g_txcache.get_total(addr);
-                    g_txcache.set_total(addr, cached_total + 1);
-                }
+            bool known = g_txcache.has_tx(tx_hash);
+            g_txcache.store_tx(addr, cached);
+            if (!known) {
+                int cached_total = g_txcache.get_total(addr);
+                g_txcache.set_total(addr, cached_total + 1);
             }
         }
         history_runtime_clear(addr);
@@ -2105,8 +2551,8 @@ static json saved_reply(const json& row) {
     if (row.contains("discardable")) reply["discardable"] = row["discardable"];
     if (row.contains("conflict_at") && row["status"] == "confirmed") reply["conflict_at"] = row["conflict_at"];
     if (row["status"] == "unknown") reply["warning"] = row.value("op_type", "") == "key_switch"
-        ? "submission outcome unknown; check encryption upgrade status for a same-nonce retry"
-        : "submission status unknown; use the saved transaction in history";
+        ? "submission outcome unknown, check encryption upgrade status for a same-nonce retry"
+        : "submission status unknown, use the saved transaction in history";
     return reply;
 }
 
@@ -2116,7 +2562,7 @@ static json send_saved_tx(const std::string& hash, const std::string& addr,
     {
         std::lock_guard<std::mutex> lock(g_mtx);
         if (!g_wallet_loaded || g_wallet.addr != addr || g_wallet_generation != generation
-            || g_own_token != token || g_wallet.rpc_url != url)
+            || g_own_token != token || network_snapshot().rpc_url != url)
             throw octra::RpcStateError("wallet changed before submission");
         send = g_own_history.start(token, hash);
     }
@@ -2132,13 +2578,13 @@ static json send_saved_tx(const std::string& hash, const std::string& addr,
     {
         std::lock_guard<std::mutex> lock(g_mtx);
         if (g_wallet_loaded && g_wallet.addr == addr && g_wallet_generation == generation
-            && g_own_token == token && g_wallet.rpc_url == url) {
+            && g_own_token == token && network_snapshot().rpc_url == url) {
             g_own_history.finish(token, hash, state, send["uncertain"], result.error);
             history_runtime_clear(addr);
             return saved_reply(g_own_history.find(token, hash));
         }
     }
-    return {{"tx_hash", hash}, {"status", "unknown"}, {"warning", "wallet changed; check saved history"}};
+    return {{"tx_hash", hash}, {"status", "unknown"}, {"warning", "wallet changed, check saved history"}};
 }
 
 static std::string private_request_id(const json& body) {
@@ -2202,7 +2648,7 @@ static json private_claim_output_cached(const std::string& addr, uint64_t genera
 }
 
 static json claim_unsent(const std::string& id, const std::string& error) {
-    return {{"id", id}, {"ok", false}, {"error", error + "; nothing was sent for this output"}};
+    return {{"id", id}, {"ok", false}, {"error", error + ", nothing was sent for this output"}};
 }
 
 static json claim_conflict_reply(const std::string& id, json saved) {
@@ -2259,7 +2705,7 @@ static json submit_private_tx(const octra::Transaction& tx, uint64_t generation,
         if (!g_wallet_loaded || g_wallet.addr != tx.from || g_wallet_generation != generation
             || token != g_own_token)
             throw octra::RpcStateError("wallet changed before private submission");
-        url = g_wallet.rpc_url;
+        url = network_snapshot().rpc_url;
         json row = {{"hash", hash}, {"from", tx.from}, {"to_", to},
             {"amount_raw", amount}, {"op_type", tx.op_type}, {"timestamp", tx.timestamp}};
         if (!output.empty()) row["output_id"] = output;
@@ -2274,7 +2720,7 @@ static json submit_private_tx(const octra::Transaction& tx, uint64_t generation,
             return reply;
         }
         if (!waiting.is_null())
-            return {{"error", "earlier transaction awaits a response; retry it from history"},
+            return {{"error", "earlier transaction awaits a response, retry it from history"},
                 {"tx_hash", waiting["hash"]}, {"status", waiting["status"]}, {"retryable", true}};
     }
     if (submitting) submitting();
@@ -2286,26 +2732,141 @@ static json submit_program_call_tx(const std::string& target,
                                    const std::string& method,
                                    const json& params,
                                    const json& body,
-                                   const std::string& default_ou) {
+                                   httplib::Response& res) {
     if (octra::decimal_text(body.value("amount", "0")) != "0")
         throw octra::TxInputError("object management amount must be zero");
     if (body.contains("approved_params")
         && (!body["approved_params"].is_array() || body["approved_params"] != params))
         throw octra::TxInputError("object management parameters differ from approval");
-    const auto ou = parse_ou(body, default_ou);
+    bool estimate_warning = false;
+    const auto fee = prepare_call_fee(body, target, "", method, params.dump(), "0", res, &estimate_warning);
+    if (!fee) return json(nullptr);
     auto bi = get_nonce_balance_for(g_wallet.addr);
     octra::Transaction tx;
     tx.from = g_wallet.addr;
     tx.to_ = target;
     tx.amount = "0";
     tx.nonce = bi.nonce + 1;
-    tx.ou = ou;
+    tx.ou = *fee;
     tx.timestamp = now_ts();
     tx.op_type = op_type;
     tx.encrypted_data = method;
     tx.message = params.dump();
     sign_tx_fields(tx);
-    return submit_tx(tx);
+    auto result = submit_tx(tx);
+    if (estimate_warning) result["warning"] = "Call work estimate is unavailable, explicit OU was signed";
+    return result;
+}
+
+static json tx_outcome(octra::RpcClient& rpc, const std::string& hash) {
+    for (int poll = 0; poll < 45; ++poll) {
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+        const auto reply = rpc.get_transaction(hash, 5);
+        if (!reply.ok || !reply.result.is_object()) continue;
+        const auto status = reply.result.value("status", "");
+        if (status == "confirmed" || status == "rejected" || status == "dropped") return reply.result;
+    }
+    return nullptr;
+}
+
+static int64_t node_head(octra::RpcClient& rpc) {
+    const auto status = rpc.node_status(5);
+    const auto head = status.ok && status.result.is_object() && status.result.contains("head_epoch")
+        ? octra::circle_relay::epoch_value(status.result["head_epoch"]) : std::nullopt;
+    if (!head) throw octra::RpcStateError("cannot read the node head epoch");
+    return *head;
+}
+
+static json submit_epoch_order(const WalletRead& read, const std::string& field, const std::string& refusal,
+    std::optional<int64_t> fixed, const std::function<octra::Transaction(int64_t)>& build) {
+    octra::RpcClient rpc(read.url);
+    std::vector<int64_t> seen;
+    auto tries = json::array();
+    json sent;
+    const int limit = fixed ? 1 : octra::circle_relay::attempts;
+    for (int attempt = 1; attempt <= limit; ++attempt) {
+        const int64_t head = fixed ? 0 : node_head(rpc);
+        const int64_t epoch = fixed ? *fixed : head + octra::circle_relay::choose_lead(seen);
+        {
+            std::lock_guard<std::mutex> lock(g_mtx);
+            read.check();
+            auto tx = build(epoch);
+            sign_tx_fields(tx);
+            sent = submit_tx(tx);
+        }
+        sent[field] = std::to_string(epoch);
+        if (fixed || sent.contains("error") || !sent.contains("tx_hash")) return sent;
+        const auto hash = sent["tx_hash"].get<std::string>();
+        const auto outcome = tx_outcome(rpc, hash);
+        json row = {{"tx_hash", hash}, {field, std::to_string(epoch)}, {"head_epoch", std::to_string(head)}};
+        if (outcome.is_null()) {
+            sent["status"] = "pending";
+            sent["warning"] = "outcome not seen yet, check this transaction before sending again";
+            tries.push_back(row);
+            sent["attempts"] = tries;
+            return sent;
+        }
+        const auto landed = octra::circle_relay::landed_epoch(outcome);
+        row["status"] = outcome.value("status", "");
+        if (landed) row["landed_epoch"] = std::to_string(*landed);
+        if (outcome.contains("error")) row["error"] = outcome["error"];
+        tries.push_back(row);
+        sent["status"] = row["status"];
+        sent["attempts"] = tries;
+        if (landed) sent["landed_epoch"] = row["landed_epoch"];
+        if (row["status"] == "confirmed") return sent;
+        if (octra::circle_relay::refusal_type(outcome) != refusal) {
+            sent["error"] = outcome.contains("error") ? outcome["error"] : json("transaction " + row["status"].get<std::string>());
+            return sent;
+        }
+        if (const auto lead = octra::circle_relay::observed_lead(head, landed)) seen.push_back(*lead);
+    }
+    sent["error"] = "the transaction epoch did not match the applying epoch after "
+        + std::to_string(limit) + " attempts";
+    return sent;
+}
+
+struct ProgramCreate {
+    std::string message;
+    std::string ou;
+    json detail;
+};
+
+static std::string compile_text(const json& result, const char* text_key, const char* value_key) {
+    if (result.contains(text_key) && result[text_key].is_string()) return result[text_key].get<std::string>();
+    if (!result.contains(value_key) || result[value_key].is_null()) return "";
+    return result[value_key].is_string() ? result[value_key].get<std::string>() : result[value_key].dump();
+}
+
+static ProgramCreate program_create_order(const json& body, const std::string& params_text) {
+    if (!body["program_create"].is_string())
+        throw octra::TxInputError("program_create must be the child Program package (deploy_payload)");
+    octra::program_cli::SourceBundle sources;
+    const auto child = octra::program_cli::inspect_creation_package(body["program_create"].get<std::string>(), sources);
+    if (!child.ok) throw octra::TxInputError("child Program package: " + child.error);
+    const auto compiled = g_rpc.compile_aml_multi(octra::program_cli::compile_files_json(sources), "main.aml", true);
+    if (!compiled.ok) throw octra::TxInputError("child Program does not compile on this network: " + compiled.error);
+    const auto checked = octra::program_cli::inspect_compile_package(compiled.result, sources);
+    if (!checked.ok) throw octra::RpcStateError(checked.error);
+    if (checked.artifact.package_b64 != child.artifact.package_b64)
+        throw octra::TxInputError("child Program package differs from this network's compiler output");
+    std::vector<octra::program_create::SourceText> files;
+    for (const auto& file : sources.files) files.push_back({file.path, file.body});
+    const auto record = octra::program_create::record_bytes(
+        octra::program_create::source_text(files),
+        compile_text(compiled.result, "abi_text", "abi"),
+        compile_text(compiled.result, "verification_text", "verification"),
+        child.artifact.certificate.dump());
+    const auto minimum = std::to_string(octra::program_create::minimum_ou(record));
+    const bool chosen = (body.contains("ou") && body["ou"].is_string() && !body["ou"].get<std::string>().empty())
+        || (body.contains("fee") && body["fee"].is_string() && !body["fee"].get<std::string>().empty());
+    const auto ou = parse_ou(body, minimum);
+    if (chosen && std::stoll(ou) < std::stoll(minimum))
+        throw octra::TxInputError("Program creation needs at least " + minimum + " OU for the child record");
+    return {octra::program_create::message(child.artifact.package_b64, params_text), ou, {
+        {"child_envelope", child.artifact.envelope_b64},
+        {"child_record_bytes", record},
+        {"minimum_ou", minimum}}};
 }
 
 static std::string compute_aes_kat_hex();
@@ -2313,6 +2874,7 @@ static bool g_pvac_foreign = false;
 
 struct EncBalResult {
     std::string cipher;
+    std::optional<int64_t> owner_display;
     int64_t decrypted = 0;
     bool ok = false;
     bool amount_known = false;
@@ -2324,6 +2886,13 @@ struct EncBalResult {
     std::optional<std::string> public_key;
     bool public_key_compatible = false;
 };
+
+static std::optional<int64_t> history_owner_amount(const EncBalResult& balance) {
+    if (!balance.ok || !balance.inspected || balance.read_unavailable) return {};
+    if (!balance.amount_known) return balance.owner_display;
+    if (balance.owner_display && *balance.owner_display != balance.decrypted) return {};
+    return balance.decrypted;
+}
 
 struct EncBalCache {
     uint64_t generation = 0;
@@ -2355,7 +2924,11 @@ static void clear_enc_bal_cache() {
     g_key_read_cache.clear();
     ++g_balance_revision;
     for (auto* cache : {&g_enc_bal_cache, &g_opening_cache}) {
-        if (*cache) octra::secure_zero(&(*cache)->result.decrypted, sizeof((*cache)->result.decrypted));
+        if (*cache) {
+            auto& result = (*cache)->result;
+            octra::secure_zero(&result.decrypted, sizeof(result.decrypted));
+            if (result.owner_display) octra::secure_zero(&*result.owner_display, sizeof(int64_t));
+        }
         cache->reset();
     }
 }
@@ -2368,7 +2941,7 @@ static void remember_pvac_key(const std::string& key) {
     g_pvac_remote_pubkey_b64 = key;
 }
 
-static EncBalResult get_encrypted_balance(const WalletRead* identity = nullptr);
+static EncBalResult get_encrypted_balance(const WalletRead* identity = nullptr, bool compare_history = false);
 
 static octra::PvacBridge::Pubkey registered_pubkey(uint64_t generation, const std::string& addr,
     const std::string& text) {
@@ -2500,7 +3073,11 @@ static LegacyCommitmentBlinding legacy_commitment_blinding_for_wallet(const std:
 
 static bool fill_pvac_key_switch_tx(octra::Transaction& tx, const std::string& addr, const std::string& pub_b64,
     const uint8_t sk[64], octra::PvacBridge& pvac, const std::string& pk_b64, int nonce, const std::string& ou,
-    const json& migration, std::string& error) {
+    const json& migration, bool entry, bool renewal, const std::string& history_source, std::string& error) {
+    if (entry && (!migration.empty() || !(pvac.proof_policy() & 2))) {
+        error = "first wallet registration needs an ownership proof and no migration";
+        return false;
+    }
     const auto pk_data = octra::base64_decode(pk_b64);
     if (pk_data.empty()) {
         error = "local pvac pubkey is unavailable";
@@ -2540,6 +3117,18 @@ static bool fill_pvac_key_switch_tx(octra::Transaction& tx, const std::string& a
             return false;
         }
     }
+    if (renewal) {
+        json renewal_data;
+        for (const auto* name : {"aes_kat", "amount_commitment", "new_cipher", "new_pubkey", "new_zero_proof",
+                "old_zero_proof", "owner_cipher", "owner_proof", "source_cipher_hash"}) {
+            if (!enc_data.contains(name) || !enc_data[name].is_string() || enc_data[name].get<std::string>().empty()) {
+                error = std::string("wallet renewal field missing: ") + name;
+                return false;
+            }
+            renewal_data[name] = enc_data[name];
+        }
+        enc_data = renewal_data;
+    }
     char hex[17];
     for (int i = 0; i < 8; i++)
         snprintf(hex + i * 2, 3, "%02x", key_hash[i]);
@@ -2551,19 +3140,20 @@ static bool fill_pvac_key_switch_tx(octra::Transaction& tx, const std::string& a
     tx.timestamp = now_ts();
     tx.op_type = "key_switch";
     tx.encrypted_data = enc_data.dump();
-    tx.message = "encryption key switch | new_key:" + std::string(hex);
-    sign_tx_fields_for(tx, pub_b64, sk);
+    tx.message = renewal ? "wallet_renewal" : entry ? "wallet_entry" : "encryption key switch | new_key:" + std::string(hex);
+    sign_tx_fields_for(tx, pub_b64, sk, history_source);
     return true;
 }
 
 static json submit_pvac_key_switch_tx(const std::string& addr, const std::string& pub_b64, const uint8_t sk[64],
     octra::PvacBridge& pvac, const std::string& pvac_pub_b64, const json& migration, const std::string& ou,
-    uint64_t generation, const json& retry) {
+    uint64_t generation, const json& retry, bool entry, bool renewal, const std::string& history_source) {
     std::string error;
     auto bi = get_nonce_balance_for(addr);
     octra::Transaction tx;
     const auto nonce = retry.is_null() ? bi.nonce + 1 : retry.at("retry_nonce").get<int>();
-    if (!fill_pvac_key_switch_tx(tx, addr, pub_b64, sk, pvac, pvac_pub_b64, nonce, ou, migration, error)) {
+    if (!fill_pvac_key_switch_tx(tx, addr, pub_b64, sk, pvac, pvac_pub_b64, nonce, ou, migration,
+        entry, renewal, history_source, error)) {
         return err_json(error);
     }
     const auto hash = octra::tx_hash(tx);
@@ -2573,7 +3163,7 @@ static json submit_pvac_key_switch_tx(const std::string& addr, const std::string
         std::lock_guard<std::mutex> lock(g_mtx);
         if (!g_wallet_loaded || g_wallet.addr != addr || g_wallet_generation != generation
             || token != g_own_token) throw octra::WalletSessionError("wallet changed before key submission");
-        url = g_wallet.rpc_url;
+        url = network_snapshot().rpc_url;
         const auto prior = g_own_history.prepare_migration(token, {{"hash", hash}, {"from", addr},
             {"to_", addr}, {"amount_raw", "0"}, {"op_type", tx.op_type}, {"timestamp", tx.timestamp}}, tx,
             retry.is_null() ? "" : retry.at("tx_hash").get<std::string>());
@@ -2590,7 +3180,7 @@ static json submit_pvac_key_switch_tx(const std::string& addr, const std::string
         reply.result, hash, reply.http_status, reply.unsent, reply.repeated);
     std::lock_guard<std::mutex> lock(g_mtx);
     if (!g_wallet_loaded || g_wallet.addr != addr || g_wallet_generation != generation
-        || token != g_own_token || g_wallet.rpc_url != url)
+        || token != g_own_token || network_snapshot().rpc_url != url)
         throw octra::WalletSessionError("wallet changed after key submission");
     if (state != "unknown") g_own_history.update(token, hash, {{"hash", hash}, {"status", state}});
     history_runtime_clear(addr);
@@ -2608,7 +3198,7 @@ static bool build_pvac_migration_payload(octra::PvacBridge& pvac, const std::str
     }
     const bool legacy_zero_reset = mode == "legacy_zero_reset";
     const bool key_refresh =
-        mode == "key_bound_migration" &&
+        mode == "keyed_migration" &&
         status.value("encrypted_balance_known", false);
     const bool valid_amount =
         legacy_zero_reset
@@ -2860,11 +3450,18 @@ static bool pvac_registered_key_compatible(octra::PvacBridge& pvac, const Wallet
     }
 }
 
+static std::string proof_policy_refusal(const octra::RpcResult& status) {
+    if (status.replied && status.code == 100 && status.error == "sender not found")
+        return "account is not on the network yet, fund it and wait until the transfer is in a block";
+    if (status.ok || status.error.empty()) return "network proof arithmetic is unavailable";
+    return "network proof arithmetic is unavailable: " + status.error;
+}
+
 static int read_proof_policy(const std::string& addr) {
     const auto status = g_rpc.get_pvac_migration_status(addr, 8);
     if (!status.ok || !status.result.is_object() ||
         status.result.value("address", json{}) != addr)
-        throw octra::RpcStateError("network proof arithmetic is unavailable");
+        throw octra::RpcStateError(proof_policy_refusal(status));
     try {
         if (status.result.contains("proof_math"))
             return octra::proof_policy(status.result);
@@ -3114,7 +3711,7 @@ static json pending_pvac_upgrade(const WalletRead& read) {
             const auto current = g_own_history.find(token, hash);
             if (current["status"] == "unknown" || current["status"] == "pending" || current["status"] == "dropped") {
                 g_own_history.migration_used(token, hash, nonce, reply.ok, reply.replied, reply.code, reply.result);
-                settle_pvac_upgrade("rejected", hash, "account nonce used; original execution outcome unavailable",
+                settle_pvac_upgrade("rejected", hash, "account nonce used, original execution outcome unavailable",
                     g_own_history.migration_confirmed(token, hash));
                 resolved = "replaced";
             }
@@ -3124,8 +3721,8 @@ static json pending_pvac_upgrade(const WalletRead& read) {
     if (row.is_null() && resolved.empty()) resolved = "resolved";
     if (row.is_null()) return json{{"mode", "upgrade_" + resolved}, {"stage", resolved},
         {"tx_hash", hash}, {"can_submit", false}, {"upgrade_inflight", false},
-        {"reason", resolved == "replaced" ? "account nonce used; checking actual key and balance next"
-            : "transaction " + resolved + "; checking balance next"}};
+        {"reason", resolved == "replaced" ? "account nonce used, checking actual key and balance next"
+            : "transaction " + resolved + ", checking balance next"}};
     json result;
     pvac_upgrade_recent_json(result);
     const auto own_nonce = row.value("nonce", 0);
@@ -3140,7 +3737,8 @@ static json pending_pvac_upgrade(const WalletRead& read) {
         result["can_submit"] = true;
         result["retry_nonce"] = own_nonce;
         result["mode"] = "upgrade_retry";
-        result["reason"] = "outcome unresolved; retry uses the same nonce so only one attempt can execute";
+        result["wallet_entry"] = row.value("wallet_entry", false);
+        result["reason"] = "outcome unresolved, retry uses the same nonce so only one attempt can execute";
         apply_pvac_upgrade_fee_gate(result, read);
     }
     return result;
@@ -3149,11 +3747,16 @@ static json pending_pvac_upgrade(const WalletRead& read) {
 static bool pvac_start_plan(const WalletRead& read, const json& body,
     httplib::Response& response, json& retry) {
     std::lock_guard<std::mutex> status_lock(g_pvac_status_mtx);
-    const auto recent = pending_pvac_upgrade(read);
+    auto recent = pending_pvac_upgrade(read);
     if (!recent.is_null() && recent.contains("retry_nonce") && recent.value("can_submit", false)
         && body.value("retry_hash", "") == recent.at("tx_hash").get<std::string>()) {
-        retry = recent;
-        return true;
+        octra::RpcClient rpc(read.url);
+        const auto reply = rpc.get_pvac_migration_status(read.addr, 8);
+        if (recent.value("wallet_entry", false) ? entry_offered(reply, read.addr) : !key_switch_plan_refused(recent, reply, read.addr)) {
+            retry = recent;
+            return true;
+        }
+        recent.erase("retry_nonce");
     }
     if (!recent.is_null()) {
         response.status = 409;
@@ -3161,7 +3764,7 @@ static bool pvac_start_plan(const WalletRead& read, const json& body,
         error["reused"] = true;
         error["error"] = recent.value("reused", false)
             ? "saved migration requires current same-nonce retry approval"
-            : "saved migration resolved; refresh status before submitting again";
+            : "saved migration resolved, refresh status before submitting again";
         response.set_content(error.dump(), "application/json");
         return false;
     }
@@ -3173,7 +3776,7 @@ static bool pvac_start_plan(const WalletRead& read, const json& body,
     return pvac_upgrade_can_start(response);
 }
 
-static json pvac_upgrade_status_json(const WalletRead* identity = nullptr) {
+static json pvac_upgrade_status_json(const WalletRead* identity = nullptr, bool force_refresh = false) {
     const auto read = identity ? *identity : wallet_read();
     octra::RpcClient rpc(read.url);
     json j;
@@ -3201,7 +3804,7 @@ static json pvac_upgrade_status_json(const WalletRead* identity = nullptr) {
         }
         addr = g_wallet.addr;
     }
-    auto eb = get_encrypted_balance(identity ? &read : nullptr);
+    auto eb = get_encrypted_balance(identity ? &read : nullptr, true);
     if (!eb.ok || eb.read_unavailable) {
         j["mode"] = "unavailable";
         j["cipher_present"] = !eb.cipher.empty() && eb.cipher != "0";
@@ -3211,6 +3814,7 @@ static json pvac_upgrade_status_json(const WalletRead* identity = nullptr) {
     bool locked = !eb.cipher.empty() && eb.cipher != "0";
     j["cipher_present"] = locked;
     j["encrypted_balance_known"] = eb.amount_known;
+    if (identity && eb.owner_display) j["owner_display_raw"] = std::to_string(*eb.owner_display);
     j["legacy_owner_decoded"] = eb.legacy_owner_decoded;
     if (eb.amount_known)
         j["encrypted_balance_raw"] = std::to_string(eb.decrypted);
@@ -3263,12 +3867,25 @@ static json pvac_upgrade_status_json(const WalletRead* identity = nullptr) {
         std::string remote_pk = remote.value("pk", "");
         bool remote_ok = remote.value("ok", false);
         const bool registered_compatible = remote.value("compatible", false);
+        const bool current = remote_ok && remote_pk == local_pk;
+        bool entry = false;
+        if (!current || force_refresh) {
+            const auto reply = rpc.get_pvac_migration_status(addr, 8);
+            entry = !remote_ok && entry_offered(reply, addr);
+            if (!entry && key_switch_plan_refused(j, reply, addr)) return j;
+        }
         std::lock_guard<std::mutex> lock(g_mtx);
         read.check();
         j["registered_key_present"] = remote_ok;
         j["registered_key_current"] = remote_ok && remote_pk == local_pk;
         j["registered_key_compatible"] = registered_compatible;
-        if (remote_ok && remote_pk == local_pk) {
+        if (entry) {
+            j["can_submit"] = true;
+            j["mode"] = "wallet_entry";
+            j["reason"] = "register the first encryption key for this account";
+            return j;
+        }
+        if (current) {
             j["encrypt_refresh_required"] = false;
             j["encrypt_remaining"] = octra::pvac_upgrade_policy::claim_capacity(0);
             j["mode"] = "current";
@@ -3283,6 +3900,10 @@ static json pvac_upgrade_status_json(const WalletRead* identity = nullptr) {
         return j;
     }
     auto ms = rpc.get_pvac_migration_status(addr, 8);
+    const bool renewal = key_proven && wallet_renewal_offered(ms, addr) && !ms.result.value("history_recovery", false)
+        && ms.result.value("migration_route", "") == "keyed_migration";
+    j["renewal"] = renewal;
+    if (!renewal && key_switch_plan_refused(j, ms, addr)) return j;
     if (!ms.ok || !ms.result.is_object() ||
         !ms.result.contains("address") || !ms.result["address"].is_string() ||
         ms.result["address"].get<std::string>() != addr ||
@@ -3301,22 +3922,22 @@ static json pvac_upgrade_status_json(const WalletRead* identity = nullptr) {
             : "historical balance cannot be opened by this wallet";
         return j;
     }
-    if (key_proven && !history_recovery && route != "history_migration" &&
-        (route != "bound_migration" ||
-         !ms.result.contains("can_v3_migrate") ||
-         !ms.result["can_v3_migrate"].is_boolean() ||
-         !ms.result["can_v3_migrate"].get<bool>())) {
+    if (key_proven && !renewal && !history_recovery && route != "history_migration" &&
+        (route != "keyed_migration" ||
+         !ms.result.contains("can_keyed_migrate") ||
+         !ms.result["can_keyed_migrate"].is_boolean() ||
+         !ms.result["can_keyed_migrate"].get<bool>())) {
         j["mode"] = "blocked";
         j["reason"] = "network does not permit encrypted balance refresh";
         return j;
     }
     if (!key_proven || history_recovery || route == "history_migration") {
-        const json& replay = ms.result.value("legacy_public_replay", json::object());
+        const json& replay = ms.result.value("history_replay", json::object());
         const json record = ms.result.value("migration_record", json::object());
         const std::string state = record.is_object() && record.contains("status") &&
             record["status"].is_string() ? record["status"].get<std::string>() :
-            replay.is_object() && replay.contains("admission_status") &&
-            replay["admission_status"].is_string() ? replay["admission_status"].get<std::string>() : "";
+            replay.is_object() && replay.contains("record_status") &&
+            replay["record_status"].is_string() ? replay["record_status"].get<std::string>() : "";
         if (state == "not_found" || state == "unavailable" ||
             state == "not_active" || state == "cipher_mismatch") {
             j["mode"] = "blocked";
@@ -3373,15 +3994,17 @@ static json pvac_upgrade_status_json(const WalletRead* identity = nullptr) {
                 j["reason"] = "legacy public migration replay amount is invalid";
                 return j;
             }
-            if (!(record_ready && !eb.amount_known) &&
-                !octra::pvac_upgrade_policy::replay_matches(
-                    eb.amount_known, eb.decrypted, replay_amount)) {
+            const auto opened = history_owner_amount(eb);
+            if (!octra::pvac_upgrade_policy::replay_matches(
+                    opened.has_value(), opened.value_or(0), replay_amount)) {
                 j["mode"] = "blocked";
-                j["reason"] = "legacy public replay does not match the locally decoded balance";
+                j["reason"] = opened ? "legacy public replay does not match the locally decoded balance" :
+                    "wallet cannot open the historical balance";
                 return j;
             }
             j["encrypted_balance_known"] = true;
-            j["encrypted_balance_raw"] = amount_raw;
+            j["encrypted_balance_raw"] = std::to_string(*opened);
+            j["history_source_hash"] = octra::sha256_hex(eb.cipher);
             if (replay_amount == 0) {
                 j["can_submit"] = true;
                 j["mode"] = "legacy_zero_reset";
@@ -3391,7 +4014,7 @@ static json pvac_upgrade_status_json(const WalletRead* identity = nullptr) {
             j["can_submit"] = true;
             j["mode"] = "legacy_public_migration";
             j["reason"] = "legacy public encrypted balance can upgrade with network-replayed amount";
-            j["legacy_public_replay_raw"] = amount_raw;
+            j["history_replay_raw"] = amount_raw;
             return j;
         }
         if (audit_class == "hidden_witness") {
@@ -3456,7 +4079,7 @@ static json pvac_upgrade_status_json(const WalletRead* identity = nullptr) {
             return j;
         }
         j["can_submit"] = true;
-        j["mode"] = "key_bound_migration";
+        j["mode"] = "keyed_migration";
         j["private_spend_refresh_required"] = true;
         j["reason"] = "encrypted balance key profile refresh required";
         j["encrypted_balance_known"] = true;
@@ -3492,7 +4115,7 @@ static json pvac_upgrade_status_json(const WalletRead* identity = nullptr) {
     }
     if (repair_required) {
         j["can_submit"] = true;
-        j["mode"] = "key_bound_migration";
+        j["mode"] = "keyed_migration";
         j["repair_required"] = true;
         j["private_spend_refresh_required"] = true;
         j["reason"] = "encrypted balance repair required after local proof self-check failed";
@@ -3500,7 +4123,7 @@ static json pvac_upgrade_status_json(const WalletRead* identity = nullptr) {
     }
     if (!committed_r) {
         j["can_submit"] = true;
-        j["mode"] = "key_bound_migration";
+        j["mode"] = "keyed_migration";
         j["private_spend_refresh_required"] = true;
         j["reason"] = "encrypted balance privacy refresh required";
         return j;
@@ -3511,7 +4134,7 @@ static json pvac_upgrade_status_json(const WalletRead* identity = nullptr) {
     if (octra::pvac_upgrade_policy::refresh_before_private_spend(
             proof_base_layers)) {
         j["can_submit"] = true;
-        j["mode"] = "key_bound_migration";
+        j["mode"] = "keyed_migration";
         j["compact_refresh"] = true;
         j["private_spend_refresh_required"] = true;
         j["reason"] = "encrypted balance compact refresh required before private spend";
@@ -3542,7 +4165,7 @@ static json submit_pvac_upgrade_tx(
     auto& pvac = *wallet.pvac;
     pvac.proof_policy(read_proof_policy(wallet.addr));
     pvac_upgrade_stage_set("checking_fee", "checking encrypted balance and upgrade fee");
-    json status = pvac_upgrade_status_json();
+    json status = pvac_upgrade_status_json(nullptr, force_refresh);
     {
         std::lock_guard<std::mutex> lock(g_mtx);
         if (!g_wallet_loaded || g_wallet.addr != wallet.addr) {
@@ -3553,10 +4176,14 @@ static json submit_pvac_upgrade_tx(
     }
     if (force_refresh && status.value("mode", "") == "current") {
         status["can_submit"] = true;
-        status["mode"] = "key_bound_migration";
+        status["mode"] = "keyed_migration";
         status["reason"] = "encrypted balance refresh requested";
     }
     std::string mode = status.value("mode", "unavailable");
+    if (!retry.is_null() && retry.value("wallet_entry", false) != (mode == "wallet_entry")) {
+        http_status = 409;
+        return err_json("wallet retry operation changed");
+    }
     if (!status.value("can_submit", false)) {
         http_status = 409;
         std::string msg = status.value("reason", "pvac upgrade is not available");
@@ -3590,9 +4217,11 @@ static json submit_pvac_upgrade_tx(
         return err_json(msg);
     }
     json migration = json::object();
-    if (mode == "cipher_proof" || mode == "key_bound_migration" || mode == "legacy_public_migration" ||
+    std::string history_source;
+    if (mode == "cipher_proof" || mode == "keyed_migration" || mode == "legacy_public_migration" ||
         mode == "legacy_commitment_migration" || mode == "legacy_zero_reset") {
-        auto eb = get_encrypted_balance();
+        const bool public_history = mode == "legacy_public_migration" || mode == "legacy_zero_reset";
+        auto eb = get_encrypted_balance(nullptr, public_history);
         if (!eb.ok) {
             http_status = 503;
             std::string msg = eb.error.empty() ? "cannot read encrypted balance" : eb.error;
@@ -3608,14 +4237,14 @@ static json submit_pvac_upgrade_tx(
             }
         }
         std::string error;
-        int64_t amount = eb.decrypted;
+        int64_t amount = mode == "legacy_zero_reset" ? 0 : eb.decrypted;
         const std::string old_pubkey =
-            (mode == "key_bound_migration" || mode == "cipher_proof")
+            (mode == "keyed_migration" || mode == "cipher_proof")
                 ? remote_pvac_pubkey_b64(wallet.addr)
                 : "";
-        const auto old_key = mode == "key_bound_migration" && !old_pubkey.empty()
+        const auto old_key = mode == "keyed_migration" && !old_pubkey.empty()
             ? registered_pubkey(wallet.generation, wallet.addr, old_pubkey) : octra::PvacBridge::Pubkey();
-        if (mode == "key_bound_migration" && !eb.amount_known &&
+        if (mode == "keyed_migration" && !eb.amount_known &&
             !pvac.try_get_stored_balance(eb.cipher, old_key.get(), amount)) {
             http_status = 409;
             const std::string msg =
@@ -3625,12 +4254,30 @@ static json submit_pvac_upgrade_tx(
         }
         if (mode == "legacy_public_migration" || mode == "legacy_commitment_migration") {
             const auto& amount_raw = mode == "legacy_public_migration"
-                ? status["legacy_public_replay_raw"] : status["encrypted_balance_raw"];
+                ? status["history_replay_raw"] : status["encrypted_balance_raw"];
             if (!parse_positive_raw_string(amount_raw, amount)) {
                 http_status = 409;
                 std::string msg = "legacy public migration replay amount is invalid";
                 pvac_upgrade_stage_set("error", msg);
                 return err_json(msg);
+            }
+        }
+        if (public_history) {
+            history_source = status.at("history_source_hash").get<std::string>();
+            if (octra::sha256_hex(eb.cipher) != history_source) {
+                http_status = 409;
+                return err_json("historical balance source changed before building");
+            }
+            if (eb.inspected && eb.key_proven && !eb.amount_known)
+                eb.amount_known = pvac.try_get_balance(eb.cipher, eb.decrypted);
+            const auto opened = history_owner_amount(eb);
+            if (!octra::pvac_upgrade_policy::replay_matches(
+                    opened.has_value(), opened.value_or(0), amount)) {
+                http_status = 409;
+                error = opened ? "legacy public replay does not match the locally decoded balance" :
+                    "wallet cannot open the historical balance";
+                pvac_upgrade_stage_set("error", error);
+                return err_json(error);
             }
         }
         const std::string proof_label =
@@ -3642,7 +4289,7 @@ static json submit_pvac_upgrade_tx(
                 ? "building commitment-history migration proof"
                 : mode == "legacy_zero_reset"
                 ? "building verified zero replacement proof"
-                : force_refresh && mode == "key_bound_migration"
+                : force_refresh && mode == "keyed_migration"
                 ? "building key-linked encrypted balance refresh proof"
                 : "building key-linked encrypted balance migration proofs";
         pvac_upgrade_stage_set("building_proof", proof_label);
@@ -3669,9 +4316,17 @@ static json submit_pvac_upgrade_tx(
                 migration,
                 error);
         }
+        if (built && public_history) {
+            int64_t replacement = 0;
+            const auto& wire = migration.at("new_cipher").get_ref<const std::string&>();
+            if (!pvac.try_get_stored_balance(wire, pvac.pk(), replacement) || replacement != amount) {
+                built = false;
+                error = "replacement does not open to the historical balance";
+            }
+        }
         if (!built) {
             http_status = 409;
-            if (mode == "key_bound_migration") {
+            if (mode == "keyed_migration") {
                 std::lock_guard<std::mutex> lock(g_mtx);
                 if (g_wallet_loaded && g_wallet.addr == wallet.addr) {
                     mark_pvac_repair_blocked(wallet.addr, error);
@@ -3680,7 +4335,7 @@ static json submit_pvac_upgrade_tx(
             pvac_upgrade_stage_set("error", error);
             return err_json(error);
         }
-        if (mode == "key_bound_migration" || mode == "cipher_proof") {
+        if (mode == "keyed_migration" || mode == "cipher_proof") {
             auto latest = get_encrypted_balance();
             {
                 std::lock_guard<std::mutex> lock(g_mtx);
@@ -3701,12 +4356,12 @@ static json submit_pvac_upgrade_tx(
             const std::string source = migration.value("source_cipher_hash", "");
             if (source.empty() || source != octra::sha256_hex(latest.cipher)) {
                 http_status = 409;
-                std::string msg = "encrypted balance changed while building refresh; retry";
+                std::string msg = "encrypted balance changed while building refresh, retry";
                 pvac_upgrade_stage_set("error", msg);
                 return err_json(msg);
             }
         }
-    } else if (mode != "empty_key_switch") {
+    } else if (mode != "empty_key_switch" && mode != "wallet_entry") {
         http_status = 409;
         pvac_upgrade_stage_set("error", "pvac upgrade mode is not admitted");
         return err_json("pvac upgrade mode is not admitted");
@@ -3722,15 +4377,18 @@ static json submit_pvac_upgrade_tx(
         migration,
         fee.raw,
         wallet.generation,
-        retry);
+        retry,
+        mode == "wallet_entry",
+        mode == "keyed_migration" && status.value("renewal", false),
+        history_source);
     if (result.contains("error")) {
         http_status = 500;
         pvac_upgrade_stage_set("error", result.value("error", "upgrade submission failed"));
     } else {
         result["mode"] = mode;
-        result["refresh"] = force_refresh && mode == "key_bound_migration";
+        result["refresh"] = force_refresh && mode == "keyed_migration";
         result["migrated_cipher"] =
-            (mode == "cipher_proof" || mode == "key_bound_migration" || mode == "legacy_public_migration" ||
+            (mode == "cipher_proof" || mode == "keyed_migration" || mode == "legacy_public_migration" ||
              mode == "legacy_commitment_migration" || mode == "legacy_zero_reset");
         {
             std::lock_guard<std::mutex> lock(g_mtx);
@@ -3749,7 +4407,7 @@ static json submit_pvac_upgrade_tx(
             result["error"] = result.value("submit_error", "transaction refused");
         } else {
             pvac_upgrade_stage_set("submitted", state == "pending" ? "transaction submitted to network"
-                : "submission outcome unknown; check encryption upgrade status", tx_hash);
+                : "submission outcome unknown, check encryption upgrade status", tx_hash);
         }
     }
     return result;
@@ -3800,7 +4458,7 @@ static bool pvac_key_ready(httplib::Response& res) {
     if (key->current) return true;
     res.status = 409;
     const auto message = !key->key.empty() && !key->compatible
-        ? "registered encryption key does not match wallet; inspect encryption upgrade status"
+        ? "registered encryption key does not match wallet, inspect encryption upgrade status"
         : "encryption key upgrade required before private operation";
     res.set_content(err_json(message).dump(), "application/json");
     return false;
@@ -3816,7 +4474,7 @@ static void refresh_pvac_key_state_readonly() {
     read_pvac_key(read, true);
 }
 
-static EncBalResult get_encrypted_balance(const WalletRead* identity) {
+static EncBalResult get_encrypted_balance(const WalletRead* identity, bool compare_history) {
     const auto read = identity ? *identity : wallet_read();
     octra::RpcClient rpc(read.url);
     EncBalResult out;
@@ -3847,7 +4505,7 @@ static EncBalResult get_encrypted_balance(const WalletRead* identity) {
         out.error = r.error.empty() ? "cannot read encrypted balance" : r.error;
         return out;
     }
-    out.cipher = r.result.value("cipher", "0");
+    out.cipher = r.result.at("cipher").get<std::string>();
     out.ok = true;
     if (out.cipher.size() > octra::wallet_cipher_limit) {
         out.error = "encrypted balance exceeds local input limit";
@@ -3947,9 +4605,11 @@ static EncBalResult get_encrypted_balance(const WalletRead* identity) {
         }
         if (!out.key_proven && !out.amount_known)
             out.amount_known = decoder->try_get_balance(out.cipher, out.decrypted);
+        if ((identity || compare_history) && !out.key_proven && !out.amount_known && remote_pk.empty())
+            out.owner_display = decoder->historical_owner_display(out.cipher);
     }
     if (!within_resources)
-        out.error = "encrypted balance exceeds local decoding work limit; ciphertext preserved";
+        out.error = "encrypted balance exceeds local decoding work limit, ciphertext preserved";
     else if (out.key_proven && remote_pk.empty())
         out.error = "registered pvac key is unavailable";
     else if (!out.amount_known)
@@ -3967,18 +4627,25 @@ static EncBalResult get_encrypted_balance(const WalletRead* identity) {
         std::lock_guard<std::mutex> cache_lock(g_enc_bal_cache_mtx);
         if (revision != g_balance_revision)
             throw octra::WalletSessionError("balance state changed during read");
-        g_enc_bal_cache = EncBalCache{generation, addr, cipher_hash, "", out, key->expires};
+        if (identity)
+            g_enc_bal_cache = EncBalCache{generation, addr, cipher_hash, "", out, key->expires};
     }
     return out;
+}
+
+static std::string import_rpc_url() {
+    const char* env_rpc = std::getenv("OCTRA_RPC_URL");
+    return env_rpc && *env_rpc ? std::string(env_rpc) : std::string(octra::mainnet_network.rpc);
 }
 
 static void init_wallet_subsystems() {
     close_own_history();
     clear_enc_bal_cache();
     const char* env_rpc = std::getenv("OCTRA_RPC_URL");
-    if (env_rpc && *env_rpc) g_wallet.rpc_url = env_rpc;
-    g_rpc.set_url(g_wallet.rpc_url);
-    select_pvac_upgrade(g_wallet.rpc_url, g_wallet.addr);
+    if (env_rpc && *env_rpc) octra::apply_rpc_url(g_wallet, env_rpc);
+    const auto network = network_snapshot_write();
+    g_rpc.set_url(network.rpc_url);
+    select_pvac_upgrade(network.rpc_url, g_wallet.addr);
     clear_fee_cache();
     g_pvac_remote_pubkey_b64.clear();
     try {
@@ -4000,7 +4667,7 @@ static void init_wallet_subsystems() {
     std::string cache_path = "data/txcache_" + g_wallet.addr.substr(3, 8);
     if (g_txcache.open(cache_path)) {
         fprintf(stderr, "txcache opened: %s\n", cache_path.c_str());
-        g_txcache.ensure_identity(TXCACHE_SCHEMA, g_wallet.rpc_url);
+        g_txcache.ensure_identity(TXCACHE_SCHEMA, network.rpc_url, network.chain_id);
     } else {
         fprintf(stderr, "txcache open failed: %s\n", cache_path.c_str());
     }
@@ -4067,7 +4734,7 @@ static bool wallet_pin_ok(const json& body, httplib::Response& res) {
         if (body["expected_wallet"].get<std::string>() != g_wallet.addr
             || body["expected_generation"].get<std::string>() != std::to_string(g_wallet_generation)) {
             res.status = 409;
-            res.set_content(err_json("wallet session changed; approve the request again").dump(), "application/json");
+            res.set_content(err_json("wallet session changed, approve the request again").dump(), "application/json");
             return false;
         }
     }
@@ -4084,7 +4751,7 @@ static bool wallet_http_session(const httplib::Request& request, httplib::Respon
         && request.get_header_value("X-Webcli-Wallet") == g_wallet.addr
         && request.get_header_value("X-Webcli-Generation") == std::to_string(g_wallet_generation)) return true;
     response.status = 409;
-    response.set_content(err_json("wallet session changed; approve the request again").dump(), "application/json");
+    response.set_content(err_json("wallet session changed, approve the request again").dump(), "application/json");
     return false;
 }
 
@@ -4097,9 +4764,187 @@ static bool wallet_http_session(const httplib::Request& request, httplib::Respon
     octra::WalletChange wallet_write(g_wallet_writers, g_session_lifetime, g_pvac_lifetime_mtx); \
     if (!wallet_write.acquire()) { \
         res.status = 409; \
-        res.set_content(err_json("wallet operation active; retry after completion").dump(), "application/json"); \
+        res.set_content(err_json("wallet operation active, retry after completion").dump(), "application/json"); \
         return; \
     }
+
+static json history_row(const json& row, const std::string& status) {
+    json tx;
+    tx["hash"] = row.value("hash", "");
+    tx["from"] = row.value("from", "");
+    tx["to_"] = row.value("to", row.value("to_", ""));
+    if (tx["to_"] != "stealth" && tx["to_"] != "multi_exec"
+        && !octra::program_cli::valid_address(tx["to_"].get<std::string>())) tx["to_"] = "";
+    tx["amount_raw"] = row.value("amount", row.value("amount_raw", "0"));
+    const std::string op_type = row.value("op_type", "standard");
+    tx["op_type"] = op_type;
+    tx["status"] = status;
+    if (row.contains("timestamp")) tx["timestamp"] = row["timestamp"];
+    const std::string enc_tag = row.value("encrypted_data", "");
+    if (op_type == "call" && enc_tag == "transfer") {
+        tx["encrypted_data"] = "transfer";
+        if (row.contains("message") && row["message"].is_string())
+            tx["message"] = row["message"];
+    }
+    if (row.contains("reason") && row["reason"].is_string())
+        tx["reject_reason"] = row["reason"].get<std::string>();
+    return tx;
+}
+
+struct PublicPage {
+    octra::public_history::Frame frame;
+    json rows = json::array();
+    json rejected = json::array();
+    json meta = json::object();
+    octra::public_history::Refused refused;
+    bool whole = false;
+    bool stored = false;
+};
+
+static bool history_pending(const octra::RpcResult& reply) {
+    return !reply.ok && reply.code == 110 && reply.error.find("address history pending") != std::string::npos;
+}
+
+static std::optional<PublicPage> fetch_public_page(const std::string& rpc_url, const std::string& addr,
+    int64_t limit, int64_t offset, bool* pending = nullptr) {
+    octra::RpcClient history(octra::endpoint_policy::history_url(rpc_url));
+    const auto fresh = history.get_txs_by_address(addr, static_cast<int>(limit), static_cast<int>(offset));
+    if (pending) *pending = history_pending(fresh);
+    const auto& page = fresh.result;
+    if (!fresh.ok || !page.is_object() || !page.contains("transactions") || !page["transactions"].is_array()
+        || !page.contains("total") || !page["total"].is_number_integer() || page["total"] < 0
+        || page["total"] > INT_MAX) return std::nullopt;
+    for (const char* key : {"transactions", "rejected", "dropped"}) {
+        if (!page.contains(key)) continue;
+        if (!page[key].is_array() || std::any_of(page[key].begin(), page[key].end(), [](const json& row) {
+            return !row.is_object() || !row.contains("hash") || !row["hash"].is_string()
+                || row["hash"].get<std::string>().empty();
+        })) return std::nullopt;
+    }
+    PublicPage result;
+    for (const auto& row : page["transactions"]) result.rows.push_back(history_row(row, "confirmed"));
+    for (const char* key : {"rejected", "dropped"})
+        if (page.contains(key))
+            for (const auto& row : page[key]) result.rejected.push_back(history_row(row, key));
+    for (const auto& row : page.value("rejected", json::array())) result.refused.rejected.push_back(history_row(row, "rejected"));
+    for (const auto& row : page.value("dropped", json::array())) result.refused.dropped.push_back(history_row(row, "dropped"));
+    result.frame = {page["total"].get<int64_t>(), offset, static_cast<int64_t>(result.rows.size()), limit};
+    result.meta = {
+        {"history_status", page.value("scanner_history", "indexed")},
+        {"history_source", page.value("scanner_source", "rpc")},
+        {"history_archive", page.value("scanner_archive", false)}
+    };
+    result.whole = page.value("scanner_history", "indexed") == "indexed";
+    return result;
+}
+
+static std::atomic<double> g_history_seen{0.0};
+
+static std::optional<json> fetch_rejected(const std::string& rpc_url, const std::string& addr) {
+    octra::RpcClient history(octra::endpoint_policy::history_url(rpc_url));
+    json rows = json::array();
+    for (int offset = 0; offset < 1000; offset += 100) {
+        const auto reply = history.call("octra_rejectedByAddress", json::array({addr, 100, offset}), 15);
+        const auto& page = reply.result;
+        if (!reply.ok || !page.is_object()) return std::nullopt;
+        const json list = page.contains("transactions") ? page["transactions"] : page.value("rejected", json::array());
+        if (!list.is_array()) return std::nullopt;
+        for (const auto& row : list)
+            if (row.is_object() && row.contains("hash") && row["hash"].is_string()) rows.push_back(history_row(row, "rejected"));
+        if (!page.value("has_more", false) || list.empty()) return rows;
+    }
+    return rows;
+}
+
+static bool direct_history(const std::string& rpc_url) {
+    return octra::endpoint_policy::history_url(rpc_url) == octra::endpoint_policy::rpc_url(rpc_url);
+}
+
+static std::optional<PublicPage> sync_public_head(const std::string& rpc_url, const std::string& chain,
+    const std::string& addr, int64_t limit, bool& pending) {
+    const auto held = g_public_history.span(chain, addr);
+    std::vector<PublicPage> pages;
+    int64_t offset = 0;
+    for (int round = 0; round < 6; ++round) {
+        const int64_t size = round == 0 ? std::max<int64_t>(limit, 50) : 200;
+        auto page = fetch_public_page(rpc_url, addr, size, offset, round == 0 ? &pending : nullptr);
+        if (!page) break;
+        pages.push_back(std::move(*page));
+        const auto& frame = pages.back().frame;
+        if (!held || frame.count < size || octra::public_history::bottom(frame) < held->hi) break;
+        offset += frame.count - 1;
+    }
+    if (pages.empty()) return std::nullopt;
+    std::for_each(pages.rbegin(), pages.rend(), [&](PublicPage& page) {
+        page.stored = page.whole && g_public_history.apply(chain, addr, page.frame, page.rows).has_value();
+    });
+    return pages.front();
+}
+
+enum class Reach { idle, reached, failed };
+
+enum class Step { failed, stuck, moved };
+
+static Step step_below(const std::string& rpc_url, const std::string& chain, const std::string& addr,
+    const octra::public_history::Span& held) {
+    auto page = fetch_public_page(rpc_url, addr, 200, held.total - held.lo - 1);
+    if (page && page->frame.total != held.total) {
+        if (page->frame.total <= held.lo) return Step::stuck;
+        page = fetch_public_page(rpc_url, addr, 200, page->frame.total - held.lo - 1);
+    }
+    if (!page) return Step::failed;
+    if (!page->whole) return Step::stuck;
+    const auto next = g_public_history.apply(chain, addr, page->frame, page->rows);
+    return next && next->lo < held.lo ? Step::moved : Step::stuck;
+}
+
+static Reach sync_public_below(const std::string& rpc_url, const std::string& chain, const std::string& addr,
+    int64_t offset, int64_t limit) {
+    Reach reach = Reach::idle;
+    for (int round = 0; round < 5; ++round) {
+        const auto held = g_public_history.span(chain, addr);
+        if (!held || octra::public_history::covers(held, offset, limit)) break;
+        const Step step = step_below(rpc_url, chain, addr, *held);
+        if (step == Step::failed) return reach == Reach::idle ? Reach::failed : reach;
+        reach = Reach::reached;
+        if (step != Step::moved) break;
+    }
+    return reach;
+}
+
+static void walk_public_history() {
+    std::mt19937 dice{std::random_device{}()};
+    int pause = 15;
+    std::string stalled;
+    for (;;) {
+        for (int slept = 0; slept < pause; slept += 3) {
+            std::this_thread::sleep_for(std::chrono::seconds(3));
+            std::lock_guard<std::mutex> lock(g_mtx);
+            if (!stalled.empty() && g_wallet.addr != stalled) break;
+        }
+        pause = 15;
+        if (now_ts() - g_history_seen.load() < 5.0) {
+            pause = std::uniform_int_distribution<int>(6, 9)(dice);
+            continue;
+        }
+        std::string addr;
+        std::string rpc_url;
+        std::string chain;
+        {
+            std::lock_guard<std::mutex> lock(g_mtx);
+            if (!g_wallet_loaded || g_own_rpc != network_snapshot().rpc_url) continue;
+            addr = g_wallet.addr;
+            rpc_url = g_own_rpc;
+            chain = g_own_chain;
+        }
+        if (chain.empty() || !direct_history(rpc_url)) continue;
+        const auto held = g_public_history.span(chain, addr);
+        if (!held || held->lo == 0) continue;
+        const bool failed = step_below(rpc_url, chain, addr, *held) == Step::failed;
+        pause = failed ? 300 : 15;
+        stalled = failed ? addr : std::string();
+    }
+}
 
 int main(int argc, char** argv) {
     octra::rpc_retry_log() = [](const octra::RpcRetry& retry) {
@@ -4161,6 +5006,11 @@ int main(int argc, char** argv) {
             lock_error.c_str());
         return 1;
     }
+
+    if (g_public_history.open("data/public_history"))
+        std::thread(walk_public_history).detach();
+    else
+        fprintf(stderr, "event = public_history status = unavailable\n");
 
     octra::ApiAccess access;
     octra::scan_and_merge_oct_files();
@@ -4327,6 +5177,7 @@ int main(int argc, char** argv) {
         PVAC_LIFETIME_WRITE_GUARD
         if (!check_access(req, res)) return;
         std::lock_guard<std::mutex> lock(g_mtx);
+        std::unique_lock<std::shared_mutex> network_lock(g_network_mtx);
         if (g_wallet_loaded) {
             res.status = 409;
             res.set_content(err_json("wallet already unlocked").dump(), "application/json");
@@ -4458,6 +5309,7 @@ int main(int argc, char** argv) {
         PVAC_LIFETIME_WRITE_GUARD
         if (!check_access(req, res)) return;
         std::lock_guard<std::mutex> lock(g_mtx);
+        std::unique_lock<std::shared_mutex> network_lock(g_network_mtx);
         if (g_wallet_loaded) {
             res.status = 409;
             res.set_content(err_json("wallet already loaded").dump(), "application/json");
@@ -4524,6 +5376,7 @@ int main(int argc, char** argv) {
         PVAC_LIFETIME_WRITE_GUARD
         if (!check_access(req, res)) return;
         std::unique_lock<std::mutex> lock(g_mtx);
+        std::unique_lock<std::shared_mutex> network_lock(g_network_mtx);
         bool already_loaded = g_wallet_loaded.load();
         json body;
         try { body = json::parse(req.body); } catch (...) {
@@ -4585,23 +5438,27 @@ int main(int argc, char** argv) {
                 } else {
                     std::string addr_v2 = octra::addr_from_mnemonic(mn, 2);
                     std::string addr_v1 = octra::addr_from_mnemonic(mn, 1);
-                    std::string rpc_url = g_wallet_loaded ? g_wallet.rpc_url : "https://devnet.octrascan.io/rpc";
+                    const auto network = network_snapshot_write();
+                    std::string rpc_url = g_wallet_loaded ? network.rpc_url : import_rpc_url();
                     octra::RpcClient probe;
                     probe.set_url(rpc_url);
                     const auto generation = g_wallet_generation;
+                    network_lock.unlock();
                     lock.unlock();
                     wallet_write.release();
                     auto r2 = probe.get_balance(addr_v2);
                     auto r1 = probe.get_balance(addr_v1);
                     if (!wallet_write.acquire()) {
                         res.status = 409;
-                        res.set_content(err_json("wallet operation active; import not applied").dump(), "application/json");
+                        res.set_content(err_json("wallet operation active, import not applied").dump(), "application/json");
                         return;
                     }
                     lock.lock();
-                    if (generation != g_wallet_generation || already_loaded != g_wallet_loaded.load()) {
+                    network_lock.lock();
+                    if (generation != g_wallet_generation || already_loaded != g_wallet_loaded.load()
+                        || !octra::network_same(network, network_snapshot_write())) {
                         res.status = 409;
-                        res.set_content(err_json("wallet changed during import; import not applied").dump(), "application/json");
+                        res.set_content(err_json("wallet changed during import, import not applied").dump(), "application/json");
                         return;
                     }
                     int64_t bal2 = 0, bal1 = 0;
@@ -4682,17 +5539,19 @@ int main(int argc, char** argv) {
     svr.Get("/api/wallet", [](const httplib::Request&, httplib::Response& res) {
         std::lock_guard<std::mutex> lock(g_mtx);
         WALLET_GUARD
+        const auto network = network_snapshot();
         json j;
         j["address"] = g_wallet.addr;
         j["public_key"] = g_wallet.pub_b64;
         j["generation"] = std::to_string(g_wallet_generation);
-        j["rpc_url"] = g_wallet.rpc_url;
+        j["rpc_url"] = network.rpc_url;
+        j["chain_id"] = network.chain_id;
+        j["signing_domain"] = network.signing_domain;
         j["explorer_url"] = g_wallet.explorer_url;
         j["bridge_signer_url"] = g_wallet.bridge_signer_url;
         j["has_master_seed"] = g_wallet.has_master_seed();
         j["hd_index"] = g_wallet.hd_index;
         j["hd_version"] = g_wallet.hd_version;
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(j.dump(), "application/json");
     });
 
@@ -4731,6 +5590,7 @@ int main(int argc, char** argv) {
         PVAC_LIFETIME_WRITE_GUARD
         if (!check_access(req, res)) return;
         std::lock_guard<std::mutex> lock(g_mtx);
+        std::unique_lock<std::shared_mutex> network_lock(g_network_mtx);
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -4835,6 +5695,7 @@ int main(int argc, char** argv) {
     svr.Post("/api/wallet/derive", [](const httplib::Request& req, httplib::Response& res) {
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
+        std::unique_lock<std::shared_mutex> network_lock(g_network_mtx);
         if (!g_wallet.has_master_seed()) {
             res.status = 400;
             res.set_content(err_json("wallet has no master seed (imported via private key)").dump(), "application/json");
@@ -4857,10 +5718,11 @@ int main(int argc, char** argv) {
         int next_index = octra::manifest_next_hd_index(g_wallet.master_seed_b64);
         if (name.empty()) name = "account " + std::to_string(next_index);
         try {
+            const auto network = network_snapshot_write();
             auto w = octra::derive_hd_account(
                 g_wallet.master_seed_b64, (uint32_t)next_index,
-                g_wallet.rpc_url, g_wallet.explorer_url, pin,
-                g_wallet.hd_version);
+                network.rpc_url, g_wallet.explorer_url, pin,
+                g_wallet.hd_version, network.chain_id, network.signing_domain, network.signing_domains);
             std::string path = octra::wallet_path_for(w.addr);
             {
                 octra::ManifestEntry me;
@@ -4937,6 +5799,18 @@ int main(int argc, char** argv) {
         res.set_content(wallet_staging().dump(), "application/json");
     });
 
+    svr.Get("/api/price", [](const httplib::Request&, httplib::Response& res) {
+        WALLET_GUARD
+        std::string explorer;
+        {
+            std::lock_guard<std::mutex> lock(g_mtx);
+            explorer = g_wallet.explorer_url;
+        }
+        const bool usable = network_snapshot().chain_id == octra::mainnet_network.chain
+            && octra::endpoint_policy::secure_rpc(explorer);
+        res.set_content(json{{"usd", usable ? oct_price(explorer) : json(nullptr)}}.dump(), "application/json");
+    });
+
     svr.Get("/api/balance", [](const httplib::Request& req, httplib::Response& res) {
         WALLET_GUARD
         const auto read = wallet_read(&req);
@@ -4985,6 +5859,7 @@ int main(int argc, char** argv) {
                 const bool present = !eb->cipher.empty() && eb->cipher != "0";
                 j["encrypted_cipher_present"] = present;
                 j["encrypted_balance_known"] = eb->amount_known;
+                if (eb->owner_display) j["owner_display_raw"] = std::to_string(*eb->owner_display);
                 if (eb->amount_known) {
                     j["encrypted_balance"] = std::to_string(eb->decrypted);
                 } else {
@@ -5003,7 +5878,6 @@ int main(int argc, char** argv) {
             j["pvac_foreign"] = true;
         std::lock_guard<std::mutex> lock(g_mtx);
         read.check();
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(j.dump(), "application/json");
     });
 
@@ -5044,7 +5918,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        const std::string cipher = remote.result.value("cipher", "0");
+        const auto& cipher = remote.result.at("cipher").get_ref<const std::string&>();
         const std::string cipher_type = remote.result.value("cipher_type", "none");
         json j;
         j["address"] = addr;
@@ -5137,7 +6011,7 @@ int main(int argc, char** argv) {
                 return;
             }
             addr = g_wallet.addr;
-            rpc_url = g_wallet.rpc_url;
+            rpc_url = network_snapshot().rpc_url;
             generation = g_wallet_generation;
         }
         int limit = 20, offset = 0;
@@ -5149,17 +6023,20 @@ int main(int argc, char** argv) {
         json own = json::array();
         uint64_t own_total = 0;
         std::string own_error;
+        const bool preview = req.has_param("source") && req.get_param_value("source") == "saved";
+        if (!preview) g_history_seen.store(now_ts());
         try {
             own = own_history_page(addr, generation, limit, offset, own_total);
-            refresh_own_rows(addr, generation, own);
+            if (!preview) refresh_own_rows(addr, generation, own);
         } catch (const std::exception& error) {
             own_error = error.what();
         }
         const auto wallet_current = [&]() {
             std::lock_guard<std::mutex> lock(g_mtx);
             return g_wallet_loaded && g_wallet.addr == addr
-                && g_wallet_generation == generation && g_wallet.rpc_url == rpc_url;
+                && g_wallet_generation == generation && network_snapshot().rpc_url == rpc_url;
         };
+        bool pending = false;
         const auto own_only = [&]() {
             if (!wallet_current()) {
                 res.status = 409;
@@ -5170,41 +6047,19 @@ int main(int argc, char** argv) {
                 {"local", own}, {"local_total", own_total}, {"total", own_total},
                 {"offset", offset}, {"limit", limit}, {"history_status", "unavailable"},
                 {"has_more", own_total > static_cast<uint64_t>(offset) + own.size()}};
+            if (pending) result["history_pending"] = true;
             if (!own_error.empty()) result["local_error"] = own_error;
             res.set_content(result.dump(), "application/json");
         };
         const double now = now_ts();
         const std::string source = req.has_param("source") ? req.get_param_value("source") : "";
-        if (!source.empty() && source != "archive" && source != "live") {
+        if (!source.empty() && source != "archive" && source != "live" && source != "saved") {
             res.status = 400;
             res.set_content(err_json("invalid history source").dump(), "application/json");
             return;
         }
         const std::string page_key = source + ":" + std::to_string(limit) + ":" + std::to_string(offset);
         HistoryRuntimeState runtime = history_runtime_get(addr);
-
-        auto convert_row = [](const json& row, const std::string& status) -> json {
-            json tx;
-            tx["hash"] = row.value("hash", "");
-            tx["from"] = row.value("from", "");
-            tx["to_"] = row.value("to", row.value("to_", ""));
-            if (tx["to_"] != "stealth" && tx["to_"] != "multi_exec"
-                && !octra::program_cli::valid_address(tx["to_"].get<std::string>())) tx["to_"] = "";
-            tx["amount_raw"] = row.value("amount", row.value("amount_raw", "0"));
-            const std::string op_type = row.value("op_type", "standard");
-            tx["op_type"] = op_type;
-            tx["status"] = status;
-            if (row.contains("timestamp")) tx["timestamp"] = row["timestamp"];
-            const std::string enc_tag = row.value("encrypted_data", "");
-            if (op_type == "call" && enc_tag == "transfer") {
-                tx["encrypted_data"] = "transfer";
-                if (row.contains("message") && row["message"].is_string())
-                    tx["message"] = row["message"];
-            }
-            if (row.contains("reason") && row["reason"].is_string())
-                tx["reject_reason"] = row["reason"].get<std::string>();
-            return tx;
-        };
 
         json txs = json::array();
         json rejected = json::array();
@@ -5229,12 +6084,99 @@ int main(int argc, char** argv) {
             served = true;
         }
 
+        const std::string chain = [&] {
+            std::lock_guard<std::mutex> lock(g_mtx);
+            return g_own_rpc == rpc_url ? g_own_chain : std::string();
+        }();
+        const bool held = !chain.empty() && g_public_history.span(chain, addr).has_value();
+        if (!served && (source.empty() || preview) && !chain.empty() && g_public_history.is_open()
+            && direct_history(rpc_url) && (offset == 0 || held || preview)) {
+            std::optional<PublicPage> head;
+            bool failed = preview;
+            if (!preview && offset == 0) {
+                head = sync_public_head(rpc_url, chain, addr, limit, pending);
+                failed = !head;
+            }
+            if (!preview && offset > 0)
+                failed = sync_public_below(rpc_url, chain, addr, offset, limit) == Reach::failed;
+            const auto saved = g_public_history.span(chain, addr);
+            if (!saved && !head) {
+                own_only();
+                return;
+            }
+            const bool direct = !saved || (head && !head->stored);
+            const bool partial = !direct && !octra::public_history::covers(saved, offset, limit);
+            txs = direct ? json::array() : g_public_history.view(chain, addr, offset, limit);
+            if (direct)
+                for (int i = 0; i < static_cast<int>(head->rows.size()) && i < limit; ++i)
+                    txs.push_back(head->rows[i]);
+            auto kept = g_public_history.refused(chain, addr);
+            if (!preview && !failed && (!kept || now - kept->at > 60.0)) {
+                if (const auto all = fetch_rejected(rpc_url, addr)) {
+                    const octra::public_history::Refused fresh{*all,
+                        head ? head->refused.dropped : kept ? kept->dropped : json::array(), now};
+                    g_public_history.keep_refused(chain, addr, fresh);
+                    kept = fresh;
+                }
+            } else if (kept && head) {
+                kept->dropped = head->refused.dropped;
+                g_public_history.keep_refused(chain, addr, *kept);
+            }
+            const double open = std::numeric_limits<double>::infinity();
+            const auto stamp = [](const json& row, double other) {
+                return row.is_object() && row.contains("timestamp") && row["timestamp"].is_number()
+                    ? row["timestamp"].get<double>() : other;
+            };
+            const auto above = offset > 0 && !direct ? g_public_history.view(chain, addr, offset - 1, 1) : json::array();
+            const double top = above.empty() ? open : stamp(above[0], open);
+            const bool deeper = static_cast<int>(txs.size()) >= limit
+                && (direct ? head->frame.total > limit : saved->hi - offset - limit > 0);
+            const double bottom = deeper && !txs.empty() ? stamp(txs.back(), -open) : -open;
+            if (kept) rejected = octra::public_history::window(*kept, top, bottom);
+            else if (head && offset == 0) rejected = head->rejected;
+            total = static_cast<int>(std::min<int64_t>(direct ? head->frame.total : saved->hi, INT_MAX));
+            const auto first = runtime.metadata.find(source + ":" + std::to_string(limit) + ":0");
+            json meta = head ? head->meta : first != runtime.metadata.end() ? first->second : json::object();
+            meta["history_status"] = failed ? "saved" : head ? head->meta.value("history_status", "indexed")
+                : meta.value("history_status", "indexed");
+            meta["history_saved"] = saved ? saved->hi - saved->lo : 0;
+            meta["history_partial"] = partial;
+            if (pending) meta["history_pending"] = true;
+            meta["history_total"] = saved ? std::max<int64_t>(saved->total, head ? head->frame.total : 0)
+                : head->frame.total;
+            meta["total"] = total;
+            meta["rejected"] = rejected;
+            if (runtime.pages.size() >= 64 && !runtime.pages.count(page_key)) runtime = {};
+            runtime.metadata[page_key] = meta;
+            runtime.pages[page_key] = txs;
+            runtime.page_ts[page_key] = now;
+            std::lock_guard<std::mutex> lock(g_mtx);
+            if (!g_wallet_loaded || g_wallet_generation != generation
+                || network_snapshot().rpc_url != rpc_url || g_wallet.addr != addr) {
+                res.status = 409;
+                res.set_content(err_json("history wallet changed").dump(), "application/json");
+                return;
+            }
+            if (head && g_txcache.is_open()) {
+                if (!head->rows.empty()) g_txcache.store_txs(addr, head->rows);
+                g_txcache.set_total(addr, std::max(static_cast<int>(head->frame.total), g_txcache.get_total(addr)));
+            }
+            if (!failed && !partial) history_runtime_put(addr, runtime);
+            served = true;
+        }
+
+        if (!served && preview) {
+            own_only();
+            return;
+        }
+
         if (!served) {
             int fetch_limit = limit;
             if (offset == 0) fetch_limit = std::max(limit, 50);
             octra::RpcClient history(octra::endpoint_policy::history_url(rpc_url));
             const auto fresh = history.get_txs_by_address(addr, fetch_limit, offset, source);
             const auto& page = fresh.result;
+            pending = history_pending(fresh);
             if (!fresh.ok || !page.is_object() || !page.contains("transactions") ||
                 !page["transactions"].is_array() || !page.contains("total") ||
                 !page["total"].is_number_integer() || page["total"] < 0 ||
@@ -5260,12 +6202,12 @@ int main(int argc, char** argv) {
                 if (fresh.result.contains("transactions")) {
                     json fetched_rows = json::array();
                     for (auto& row : fresh.result["transactions"]) {
-                        json converted = convert_row(row, "confirmed");
+                        json converted = history_row(row, "confirmed");
                         fetched_rows.push_back(converted);
                     }
                     std::lock_guard<std::mutex> lock(g_mtx);
                     if (!g_wallet_loaded || g_wallet_generation != generation
-                        || g_wallet.rpc_url != rpc_url || g_wallet.addr != addr) {
+                        || network_snapshot().rpc_url != rpc_url || g_wallet.addr != addr) {
                         res.status = 409;
                         res.set_content(err_json("history wallet changed").dump(), "application/json");
                         return;
@@ -5279,10 +6221,10 @@ int main(int argc, char** argv) {
                 }
                 if (fresh.result.contains("rejected"))
                     for (auto& row : fresh.result["rejected"])
-                        rejected.push_back(convert_row(row, "rejected"));
+                        rejected.push_back(history_row(row, "rejected"));
                 if (fresh.result.contains("dropped"))
                     for (auto& row : fresh.result["dropped"])
-                        rejected.push_back(convert_row(row, "dropped"));
+                        rejected.push_back(history_row(row, "dropped"));
                 runtime.metadata[page_key] = {
                     {"history_status", page.value("scanner_history", "indexed")},
                     {"history_source", page.value("scanner_source", "rpc")},
@@ -5295,7 +6237,7 @@ int main(int argc, char** argv) {
                 {
                     std::lock_guard<std::mutex> lock(g_mtx);
                     if (!g_wallet_loaded || g_wallet_generation != generation
-                        || g_wallet.rpc_url != rpc_url || g_wallet.addr != addr) {
+                        || network_snapshot().rpc_url != rpc_url || g_wallet.addr != addr) {
                         res.status = 409;
                         res.set_content(err_json("history wallet changed").dump(), "application/json");
                         return;
@@ -5310,7 +6252,7 @@ int main(int argc, char** argv) {
             runtime.page_ts[page_key] = now;
             std::lock_guard<std::mutex> lock(g_mtx);
             if (g_wallet_loaded && g_wallet_generation == generation
-                && g_wallet.rpc_url == rpc_url && g_wallet.addr == addr)
+                && network_snapshot().rpc_url == rpc_url && g_wallet.addr == addr)
                 history_runtime_put(addr, runtime);
         }
 
@@ -5322,15 +6264,19 @@ int main(int argc, char** argv) {
         }
         j["local"] = own;
         if (offset == 0) {
-            std::lock_guard<std::mutex> lock(g_mtx);
-            if (g_wallet_loaded && g_wallet_generation == generation
-                && g_wallet.rpc_url == rpc_url && g_txcache.is_open()) {
-                for (const auto& row : g_txcache.load_page(addr, 50, 0)) {
-                    const auto op = row.value("op_type", "");
-                    if (op != "stealth" && op != "claim" && tx_status_is_pending_like(row))
-                        j["local"].push_back(row);
-                }
+            json waiting = json::array();
+            {
+                std::lock_guard<std::mutex> lock(g_mtx);
+                if (g_wallet_loaded && g_wallet_generation == generation
+                    && network_snapshot().rpc_url == rpc_url && g_txcache.is_open())
+                    for (const auto& row : g_txcache.load_page(addr, 50, 0)) {
+                        const auto op = row.value("op_type", "");
+                        if (op != "stealth" && op != "claim" && tx_status_is_pending_like(row)) waiting.push_back(row);
+                    }
             }
+            for (const auto& row : waiting)
+                if (chain.empty() || !g_public_history.row(chain, row.value("hash", "")).has_value())
+                    j["local"].push_back(row);
         }
         j["local_total"] = own_total;
         if (!own_error.empty()) j["local_error"] = own_error;
@@ -5529,7 +6475,17 @@ int main(int argc, char** argv) {
         res.set_content(j.dump(), "application/json");
     });
 
-    svr.Get("/api/fee", [](const httplib::Request&, httplib::Response& res) {
+    svr.Get("/api/fee", [](const httplib::Request& req, httplib::Response& res) {
+        if (req.get_param_value("op") == "circle_call") {
+            res.set_header("Cache-Control", "no-store");
+            res.set_content(circle_call_quote().dump(), "application/json");
+            return;
+        }
+        if (req.get_param_value("op") == "deploy_circle" || req.get_param_value("op") == "circle_program_update") {
+            res.set_header("Cache-Control", "no-store");
+            res.set_content(circle_metadata_quote(req.get_param_value("op")).dump(), "application/json");
+            return;
+        }
         double now = now_ts();
         {
             std::lock_guard<std::mutex> lock(g_fee_mtx);
@@ -5544,7 +6500,6 @@ int main(int argc, char** argv) {
             "decrypt",
             "stealth",
             "claim",
-            "deploy",
             "program_deploy",
             "call",
             "program_exec",
@@ -5578,9 +6533,9 @@ int main(int argc, char** argv) {
             return;
         }
         std::string to = body.value("to", "");
-        if (to.empty() || to.size() != 47 || to.substr(0, 3) != "oct") {
+        if (!octra::program_cli::valid_address(to)) {
             res.status = 400;
-            res.set_content(err_json("invalid address").dump(), "application/json");
+            res.set_content(err_json("invalid recipient address: expected oct and 44 base58 characters").dump(), "application/json");
             return;
         }
         int64_t raw = parse_amount_raw(body);
@@ -5644,12 +6599,22 @@ int main(int argc, char** argv) {
             if (recent.contains("retry_nonce")) {
                 const auto actual = pvac_upgrade_status_json(&read);
                 recent["retry_mode"] = actual.value("mode", "unavailable");
+                if (actual.value("can_submit", false) && recent.value("wallet_entry", false) != (recent["retry_mode"] == "wallet_entry")) {
+                    recent["mode"] = "blocked";
+                    recent["can_submit"] = false;
+                    recent["reason"] = "wallet retry operation changed";
+                    recent.erase("retry_nonce");
+                }
                 for (const auto* field : {"encrypted_balance_raw", "encrypted_balance_known", "cipher_present",
                     "repair_required", "compact_refresh", "private_spend_refresh_required", "encrypt_refresh_required"})
                     if (actual.contains(field)) recent[field] = actual[field];
                 if (!actual.value("can_submit", false)) {
                     recent["can_submit"] = false;
                     recent["reason"] = actual.value("reason", "migration state unavailable");
+                    if (recent["retry_mode"] == "blocked") {
+                        recent["mode"] = "blocked";
+                        recent.erase("retry_nonce");
+                    }
                 }
             }
             std::lock_guard<std::mutex> lock(g_mtx);
@@ -5823,7 +6788,7 @@ int main(int argc, char** argv) {
             }
         } else {
             res.status = 409;
-            res.set_content(err_json("pvac key is not registered; run encryption key upgrade first").dump(), "application/json");
+            res.set_content(err_json("pvac key is not registered, run encryption key upgrade first").dump(), "application/json");
             return;
         }
         {
@@ -5971,7 +6936,7 @@ int main(int argc, char** argv) {
         if (!eb_r.ok || !eb_r.result.is_object()) {
             eb.error = eb_r.error.empty() ? "cannot read encrypted balance" : eb_r.error;
         } else {
-            eb.cipher = eb_r.result.value("cipher", "0");
+            eb.cipher = eb_r.result.at("cipher").get<std::string>();
             eb.ok = true;
             eb.amount_known = eb.cipher.empty() || eb.cipher == "0"
                 || pvac.try_get_balance(eb.cipher, eb.decrypted);
@@ -6190,7 +7155,7 @@ int main(int argc, char** argv) {
             auto pr = g_rpc.get_public_key(to);
             if (!pr.ok && !pr.replied) {
                 res.status = 503;
-                res.set_content(err_json(octra::rpc_cause("cannot read recipient public key", pr.error) + "; nothing was sent").dump(),
+                res.set_content(err_json(octra::rpc_cause("cannot read recipient public key", pr.error) + ", nothing was sent").dump(),
                     "application/json");
                 return;
             }
@@ -6241,11 +7206,11 @@ int main(int argc, char** argv) {
         auto eb_r = g_rpc.get_encrypted_balance(from_addr, eb_sig, from_pub_b64);
         if (!eb_r.ok || !eb_r.result.is_object()) {
             res.status = 500;
-            res.set_content(err_json(octra::rpc_cause("failed to fetch encrypted balance", eb_r.error) + "; nothing was sent").dump(),
+            res.set_content(err_json(octra::rpc_cause("failed to fetch encrypted balance", eb_r.error) + ", nothing was sent").dump(),
                 "application/json");
             return;
         }
-        std::string eb_cipher = eb_r.result.value("cipher", "0");
+        const auto& eb_cipher = eb_r.result.at("cipher").get_ref<const std::string&>();
         if (eb_cipher.empty() || eb_cipher == "0") {
             res.status = 400;
             res.set_content(err_json("no encrypted balance available").dump(), "application/json");
@@ -6492,7 +7457,7 @@ int main(int argc, char** argv) {
                     } else if (!g_pvac_confirmed) {
                         o["claimable"] = false;
                         o["claim_status"] = "pvac_key_not_confirmed";
-                    } else if (amount_hash != "pvac_key_bound_output_v1") {
+                    } else if (amount_hash != "keyed_output") {
                         o["claimable"] = false;
                         o["claim_status"] = "legacy_stealth_output";
                     } else if (stored_commitment.size() == 32 && g_pvac_ok) {
@@ -6552,7 +7517,7 @@ int main(int argc, char** argv) {
         if (std::stoull(request_fee) < 3000)
             throw octra::TxInputError("claim fee must be at least 3000 OU");
         ClaimOperationGuard claim_operation;
-        if (!claim_operation.acquire(g_wallet.addr, generation, g_wallet.rpc_url, ids)) {
+        if (!claim_operation.acquire(g_wallet.addr, generation, network_snapshot().rpc_url, ids)) {
             res.status = 409;
             res.set_content(err_json("claim output operation already active").dump(), "application/json");
             return;
@@ -6610,7 +7575,7 @@ int main(int argc, char** argv) {
         auto sr = g_rpc.get_stealth_outputs_by_id(ids, 10);
         if (!sr.ok) {
             res.status = 503;
-            res.set_content(err_json(octra::rpc_cause("failed to fetch every requested output", sr.error) + "; nothing was sent").dump(),
+            res.set_content(err_json(octra::rpc_cause("failed to fetch every requested output", sr.error) + ", nothing was sent").dump(),
                 "application/json");
             return;
         }
@@ -6622,11 +7587,11 @@ int main(int argc, char** argv) {
             if (output.value("claimed", 0) != 0) return false;
             const auto id = std::to_string(octra::claim_id(output["id"]));
             return !previous.contains(id) && !blocked.contains(id)
-                && output.value("amount_hash", "") == "pvac_key_bound_output_v1";
+                && output.value("amount_hash", "") == "keyed_output";
         });
         if (static_cast<size_t>(requested) > available) {
             res.status = 409;
-            res.set_content(json{{"error", "encrypted balance claim capacity exceeded; refresh balance or request fewer outputs"},
+            res.set_content(json{{"error", "encrypted balance claim capacity exceeded, refresh balance or request fewer outputs"},
                 {"claim_capacity", available}}.dump(), "application/json");
             return;
         }
@@ -6658,14 +7623,14 @@ int main(int argc, char** argv) {
             }
             if (submission_failed) {
                 results.push_back({{"id", out_id}, {"ok", false},
-                    {"error", "claim batch stopped after submission failure; check transaction status before retry"}});
+                    {"error", "claim batch stopped after submission failure, check transaction status before retry"}});
                 continue;
             }
             if (out.value("claimed", 0) != 0) {
                 results.push_back({{"id", out_id}, {"ok", false}, {"error", "already claimed"}});
                 continue;
             }
-            if (out.value("amount_hash", "") != "pvac_key_bound_output_v1") {
+            if (out.value("amount_hash", "") != "keyed_output") {
                 results.push_back({{"id", out_id}, {"ok", false}, {"error", "legacy_stealth_output"}});
                 continue;
             }
@@ -6683,7 +7648,7 @@ int main(int argc, char** argv) {
                     }
                     submit_attempted = true;
                     auto sr2 = send_saved_tx(recovery[out_id]["tx_hash"], g_wallet.addr,
-                        generation, token, g_wallet.rpc_url);
+                        generation, token, network_snapshot().rpc_url);
                     if (sr2.contains("error")) {
                         submission_failed = true;
                         results.push_back({{"id", out_id}, {"ok", false}, {"error", sr2["error"]}});
@@ -6797,7 +7762,7 @@ int main(int argc, char** argv) {
             if (!wallet_http_session(req, res)) return;
             if (!wallet_pin_ok(body, res)) return;
             addr = g_wallet.addr;
-            url = g_wallet.rpc_url;
+            url = network_snapshot().rpc_url;
             generation = g_wallet_generation;
         }
         const auto token = own_history_open(addr, generation, true);
@@ -6812,7 +7777,7 @@ int main(int argc, char** argv) {
         {
             std::lock_guard<std::mutex> lock(g_mtx);
             if (!g_wallet_loaded || g_wallet.addr != addr || g_wallet_generation != generation
-                || g_wallet.rpc_url != url || g_own_token != token)
+                || network_snapshot().rpc_url != url || g_own_token != token)
                 throw octra::RpcStateError("wallet changed before retry");
             const auto row = g_own_history.find(token, hash);
             if (row.is_null()) throw octra::RpcStateError("saved transaction not found");
@@ -6855,13 +7820,13 @@ int main(int argc, char** argv) {
             }
             generation = g_wallet_generation;
             addr = g_wallet.addr;
-            url = g_wallet.rpc_url;
+            url = network_snapshot().rpc_url;
         }
         try {
             token = own_history_open(addr, generation);
             std::lock_guard<std::mutex> lock(g_mtx);
             if (g_wallet_loaded && g_wallet_generation == generation && g_wallet.addr == addr
-                && g_wallet.rpc_url == url && g_own_token == token)
+                && network_snapshot().rpc_url == url && g_own_token == token)
                 own = g_own_history.find(token, hash);
         } catch (const std::exception&) {}
         octra::RpcClient rpc(url);
@@ -6873,13 +7838,14 @@ int main(int argc, char** argv) {
         if (!own.is_null()) {
             std::lock_guard<std::mutex> lock(g_mtx);
             if (!g_wallet_loaded || g_wallet_generation != generation || g_wallet.addr != addr
-                || g_wallet.rpc_url != url || g_own_token != token) {
+                || network_snapshot().rpc_url != url || g_own_token != token) {
                 res.status = 409;
                 res.set_content(err_json("history wallet changed").dump(), "application/json");
                 return;
             }
             observe_own_tx(token, hash, r, nonce, replacements, output);
             own = g_own_history.find(token, hash);
+            if (r.ok) octra::transaction_terms(own, r.result, hash);
             res.set_content(own.dump(), "application/json");
             return;
         }
@@ -6930,6 +7896,7 @@ int main(int argc, char** argv) {
             j["encrypted_data"] = t["encrypted_data"];
         if (t.contains("ou")) j["ou"] = t.value("ou", "");
         j["status"] = t.value("status", "pending");
+        octra::transaction_terms(j, t, hash);
         if (t.contains("reason") && t["reason"].is_string())
             j["reject_reason"] = t["reason"].get<std::string>();
         if (t.contains("detail") && t["detail"].is_string())
@@ -6943,7 +7910,7 @@ int main(int argc, char** argv) {
         }
         std::lock_guard<std::mutex> lock(g_mtx);
         if (!g_wallet_loaded || g_wallet_generation != generation || g_wallet.addr != addr
-            || g_wallet.rpc_url != url) {
+            || network_snapshot().rpc_url != url) {
             res.status = 409;
             res.set_content(err_json("history wallet changed").dump(), "application/json");
             return;
@@ -6969,7 +7936,6 @@ int main(int argc, char** argv) {
         j["view_pubkey"] = octra::base64_encode(view_pk, 32);
         j["has_master_seed"] = g_wallet.has_master_seed();
         octra::secure_zero(view_sk, 32);
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(j.dump(), "application/json");
     });
 
@@ -6985,14 +7951,14 @@ int main(int argc, char** argv) {
         std::string confirm = body.value("confirm", "");
         if (confirm != "I_UNDERSTAND_KEY_EXPORT_RISK") {
             res.status = 403;
-            res.set_content(err_json("missing or invalid confirmation; pass confirm=\"I_UNDERSTAND_KEY_EXPORT_RISK\" in body").dump(), "application/json");
+            res.set_content(err_json("missing or invalid confirmation, pass confirm=\"I_UNDERSTAND_KEY_EXPORT_RISK\" in body").dump(), "application/json");
             return;
         }
         if (!wallet_pin_ok(body, res)) return;
         json j;
         j["private_key"] = g_wallet.priv_b64;
         j["mnemonic"] = g_wallet.mnemonic;
-        j["warning"] = "treat these values as plaintext secret; never paste into shared transcripts, screen-shares, or untrusted machines";
+        j["warning"] = "treat these values as plaintext secret, never paste into shared transcripts, screen-shares, or untrusted machines";
         res.set_content(j.dump(), "application/json");
     });
 
@@ -7032,14 +7998,14 @@ int main(int argc, char** argv) {
             res.set_content(err_json("invalid json").dump(), "application/json");
             return;
         }
-        std::string source = body.value("source", "");
-        if (source.empty()) {
+        const auto sources = octra::program_cli::web_sources(body);
+        if (!sources.ok) {
             res.status = 400;
-            res.set_content(err_json("source required").dump(), "application/json");
+            res.set_content(err_json(sources.error).dump(), "application/json");
             return;
         }
         bool program = body.value("program", false);
-        auto r = g_rpc.compile_aml(source, program);
+        auto r = g_rpc.compile_aml(sources.bundle.main_source, program);
         if (!r.ok) {
             res.status = 400;
             std::string safe_err = r.error;
@@ -7047,23 +8013,25 @@ int main(int argc, char** argv) {
             res.set_content(err_json(safe_err).dump(), "application/json");
             return;
         }
+        const auto checked = octra::program_cli::inspect_compile_package(
+            r.result,
+            sources.bundle);
+        if (!checked.ok) {
+            res.status = 400;
+            res.set_content(err_json(checked.error).dump(), "application/json");
+            return;
+        }
         json j;
-        j["bytecode"] = r.result.value("bytecode", "");
+        j["bytecode"] = checked.artifact.envelope_b64;
+        j["program_envelope"] = checked.artifact.envelope_b64;
         j["size"] = r.result.value("size", 0);
-        j["instructions"] = r.result.value("instructions", 0);
-        j["version"] = octra::compiler_version(r.result.value("version", json()));
+        j["instructions"] = checked.artifact.instructions;
+        j["version"] = octra::compiler_version(checked.artifact.version);
         if (r.result.contains("abi")) j["abi"] = r.result["abi"];
         if (r.result.contains("disasm")) j["disasm"] = r.result["disasm"];
-        if (r.result.contains("verification")) j["verification"] = r.result["verification"];
-        if (r.result.contains("certificate")) j["certificate"] = r.result["certificate"];
-        if (r.result.contains("program_envelope")) j["program_envelope"] = r.result["program_envelope"];
-        if (r.result.contains("deploy_payload")) {
-            j["deploy_payload"] = r.result["deploy_payload"];
-            const std::string payload =
-                r.result["deploy_payload"].get<std::string>();
-            j["program_min_ou"] =
-                std::to_string(program_deploy_required_ou(payload));
-        }
+        j["certificate"] = checked.artifact.certificate;
+        append_program_verification(j, r.result, r.body);
+        append_program_offer(j, json{{"deploy_payload", checked.artifact.package_b64}});
         res.set_content(j.dump(), "application/json");
         } catch (const std::exception& ex) {
             res.status = 500;
@@ -7083,15 +8051,29 @@ int main(int argc, char** argv) {
             res.set_content(err_json("invalid json").dump(), "application/json");
             return;
         }
-        auto files = body.value("files", json::array());
-        std::string main_path = body.value("main", "main.aml");
-        bool program = body.value("program", false);
-        if (files.empty()) {
+        const auto sources = octra::program_cli::web_sources(body);
+        if (!sources.ok) {
             res.status = 400;
-            res.set_content(err_json("files required").dump(), "application/json");
+            res.set_content(err_json(sources.error).dump(), "application/json");
             return;
         }
-        auto r = g_rpc.compile_aml_multi(files, main_path, program);
+        if (body.contains("calls")) {
+            try {
+                res.set_content(linked_compile(body, sources.bundle).dump(), "application/json");
+            } catch (const octra::TxInputError& error) {
+                res.status = 400;
+                res.set_content(err_json(error.what()).dump(), "application/json");
+            } catch (const octra::RpcStateError& error) {
+                res.status = 503;
+                res.set_content(err_json(error.what()).dump(), "application/json");
+            }
+            return;
+        }
+        bool program = body.value("program", false);
+        auto r = g_rpc.compile_aml_multi(
+            octra::program_cli::compile_files_json(sources.bundle),
+            "main.aml",
+            program);
         if (!r.ok) {
             res.status = 400;
             std::string safe_err = r.error;
@@ -7099,23 +8081,25 @@ int main(int argc, char** argv) {
             res.set_content(err_json(safe_err).dump(), "application/json");
             return;
         }
+        const auto checked = octra::program_cli::inspect_compile_package(
+            r.result,
+            sources.bundle);
+        if (!checked.ok) {
+            res.status = 400;
+            res.set_content(err_json(checked.error).dump(), "application/json");
+            return;
+        }
         json j;
-        j["bytecode"] = r.result.value("bytecode", "");
+        j["bytecode"] = checked.artifact.envelope_b64;
+        j["program_envelope"] = checked.artifact.envelope_b64;
         j["size"] = r.result.value("size", 0);
-        j["instructions"] = r.result.value("instructions", 0);
-        j["version"] = octra::compiler_version(r.result.value("version", json()));
+        j["instructions"] = checked.artifact.instructions;
+        j["version"] = octra::compiler_version(checked.artifact.version);
         if (r.result.contains("abi")) j["abi"] = r.result["abi"];
         if (r.result.contains("disasm")) j["disasm"] = r.result["disasm"];
-        if (r.result.contains("verification")) j["verification"] = r.result["verification"];
-        if (r.result.contains("certificate")) j["certificate"] = r.result["certificate"];
-        if (r.result.contains("program_envelope")) j["program_envelope"] = r.result["program_envelope"];
-        if (r.result.contains("deploy_payload")) {
-            j["deploy_payload"] = r.result["deploy_payload"];
-            const std::string payload =
-                r.result["deploy_payload"].get<std::string>();
-            j["program_min_ou"] =
-                std::to_string(program_deploy_required_ou(payload));
-        }
+        j["certificate"] = checked.artifact.certificate;
+        append_program_verification(j, r.result, r.body);
+        append_program_offer(j, json{{"deploy_payload", checked.artifact.package_b64}});
         res.set_content(j.dump(), "application/json");
         } catch (const std::exception& ex) {
             res.status = 500;
@@ -7151,6 +8135,7 @@ int main(int argc, char** argv) {
         }
         json j;
         j["address"] = r.result.value("address", "");
+        j["creates_programs"] = octra::program_create::creation_parent(j["address"].get<std::string>());
         j["deployer"] = r.result.value("deployer", "");
         j["nonce"] = r.result.value("nonce", 0);
         res.set_content(j.dump(), "application/json");
@@ -7166,48 +8151,73 @@ int main(int argc, char** argv) {
             res.set_content(err_json("invalid json").dump(), "application/json");
             return;
         }
-        if (!wallet_pin_ok(body, res)) return;
         std::string bytecode = body.value("bytecode", "");
         std::string deploy_payload = body.value("deploy_payload", "");
+        if (deploy_payload.empty()) {
+            res.status = 400;
+            res.set_content(err_json("program package required").dump(), "application/json");
+            return;
+        }
         if (bytecode.empty()) {
             res.status = 400;
             res.set_content(err_json("bytecode required").dump(), "application/json");
             return;
         }
-        auto bi = get_nonce_balance_for(g_wallet.addr);
-        int nonce = bi.nonce;
-        auto ar = g_rpc.compute_contract_address(bytecode, g_wallet.addr, nonce + 1);
-        if (!ar.ok) {
+        const json offered = {
+            {"bytecode", bytecode},
+            {"program_envelope", bytecode},
+            {"deploy_payload", deploy_payload}
+        };
+        const bool linked = octra::program_cli::linked_payload(deploy_payload);
+        const auto checked = linked
+            ? octra::program_cli::inspect_linked_web_package(body, offered)
+            : octra::program_cli::inspect_web_package(body, offered);
+        if (!checked.ok) {
             res.status = 400;
-            res.set_content(err_json(ar.error).dump(), "application/json");
+            res.set_content(err_json(checked.error).dump(), "application/json");
             return;
         }
-        std::string contract_addr = ar.result.value("address", "");
+        bytecode = checked.artifact.envelope_b64;
+        deploy_payload = checked.artifact.package_b64;
+        if (!wallet_pin_ok(body, res)) return;
+        const auto limits = program_limits(body, !deploy_payload.empty());
+        auto bi = get_nonce_balance_for(g_wallet.addr);
+        int nonce = bi.nonce;
+        std::string contract_addr;
+        const auto address = octra::program_cli::program_address_from_envelope(
+            bytecode,
+            g_wallet.addr,
+            nonce + 1);
+        if (!address) {
+            res.status = 400;
+            res.set_content(err_json("Program address calculation failed").dump(), "application/json");
+            return;
+        }
+        contract_addr = *address;
         octra::Transaction tx;
         tx.from = g_wallet.addr;
         tx.to_ = contract_addr;
         tx.amount = "0";
         tx.nonce = nonce + 1;
-        long long program_min_ou = deploy_payload.empty()
-            ? 200000
-            : program_deploy_required_ou(deploy_payload);
-        std::string required_program_ou = std::to_string(program_min_ou);
-        tx.ou = parse_ou(body, required_program_ou);
-        if (!deploy_payload.empty()) {
-            std::string provided_ou = body.value("ou", "");
-            if (provided_ou.empty()) provided_ou = body.value("fee", "");
-            if (!provided_ou.empty() && provided_ou != required_program_ou) {
-                res.status = 400;
-                res.set_content(
-                    err_json("Program package fee must equal required fee").dump(),
-                    "application/json");
-                return;
+        if (!limits) {
+            const auto runtime = g_rpc.call("octra_runtimeVersion", json::array(), 5);
+            if (!runtime.ok) throw octra::RpcStateError("cannot verify transaction RPC network");
+            const bool historical = octra::tx_format(current_tx_profile(), runtime.result, false)
+                == octra::TxFormat::historical;
+            const auto required = std::to_string(historical
+                ? program_deploy_required_ou(deploy_payload, octra::TxFormat::historical)
+                : program_deploy_base_ou(deploy_payload.size()));
+            tx.ou = parse_ou(body, required);
+            if (historical) {
+                const auto exact = body.value("ou", "");
+                const auto supplied = exact.empty() ? body.value("fee", "") : exact;
+                if (!supplied.empty() && supplied != required)
+                    throw octra::TxInputError("Program package fee must equal required fee");
             }
-            tx.ou = required_program_ou;
         }
         tx.timestamp = now_ts();
-        tx.op_type = deploy_payload.empty() ? "deploy" : "program_deploy";
-        tx.encrypted_data = deploy_payload.empty() ? bytecode : deploy_payload;
+        tx.op_type = "program_deploy";
+        tx.encrypted_data = deploy_payload;
         std::string params_str = body.value("params", "");
         if (!params_str.empty() && !octra::program_args(params_str)) {
             res.status = 400;
@@ -7215,14 +8225,13 @@ int main(int argc, char** argv) {
             return;
         }
         if (!params_str.empty()) tx.message = params_str;
-        std::string source_text = body.value("source", "");
-        std::string abi_text = body.value("abi", "");
-        sign_tx_fields(tx);
-        auto result = submit_tx(tx);
+        auto result = submit_program(tx, limits);
         if (result.contains("error")) {
             res.status = 500;
         } else {
             result["contract_address"] = contract_addr;
+            result["creates_programs"] = octra::program_create::creation_parent(contract_addr);
+            if (linked) result["linked_calls"] = checked.artifact.calls;
         }
         res.set_content(result.dump(), "application/json");
     });
@@ -7305,13 +8314,19 @@ int main(int argc, char** argv) {
         tx.to_ = addr;
         tx.amount = amount_str;
         tx.nonce = nonce + 1;
-        tx.ou = parse_ou(body, "1000");
+        const auto limits = program_limits(body, true);
+        bool estimate_warning = false;
+        if (!limits) {
+            const auto fee = prepare_call_fee(body, "", addr, method, params_str, amount_str, res, &estimate_warning);
+            if (!fee) return;
+            tx.ou = *fee;
+        }
         tx.timestamp = now_ts();
         tx.op_type = "call";
         tx.encrypted_data = method;
         tx.message = params_str;
-        sign_tx_fields(tx);
-        auto result = submit_tx(tx);
+        auto result = submit_program(tx, limits);
+        if (estimate_warning) result["warning"] = "Call work estimate is unavailable, explicit OU was signed";
         if (result.contains("error")) res.status = 500;
         res.set_content(result.dump(), "application/json");
     });
@@ -7325,8 +8340,31 @@ int main(int argc, char** argv) {
             res.set_content(err_json("address or circle_id required").dump(), "application/json");
             return;
         }
+        if (circle_id.empty() && req.get_param_value("work") == "1"
+            && !req.get_param_value("method").empty()) {
+            const auto params = req.get_param_value("params");
+            const auto amount = req.get_param_value("amount");
+            auto measured = measure_call(
+                "",
+                addr,
+                req.get_param_value("method"),
+                params.empty() ? "[]" : params,
+                amount.empty() ? "0" : amount);
+            if (!measured.value("ok", false)) {
+                res.status = measured.value("status", 502);
+                res.set_content(measured.dump(), "application/json");
+                return;
+            }
+            const auto quote = g_rpc.call("octra_recommendedFee", json::array({"call"}), 10);
+            measured["call_quote"] = quote.ok ? quote.result : json(nullptr);
+            measured["call_estimate"] = measured["estimate"];
+            res.set_content(measured.dump(), "application/json");
+            return;
+        }
         auto r = circle_id.empty()
-          ? g_rpc.vm_contract(addr)
+          ? (req.get_param_value("work") == "1"
+              ? g_rpc.call("octra_programInfo", json::array({addr, "call_work"}), 10)
+              : g_rpc.vm_contract(addr))
           : g_rpc.circle_program_info_auth(
               circle_id,
               g_wallet.addr,
@@ -7336,6 +8374,10 @@ int main(int argc, char** argv) {
             res.status = 404;
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
+        }
+        if (circle_id.empty() && req.get_param_value("work") == "1" && r.result.contains("image_work")) {
+            const auto quote = g_rpc.call("octra_recommendedFee", json::array({"call"}), 10);
+            r.result["call_quote"] = quote.ok ? quote.result : json(nullptr);
         }
         res.set_content(r.result.dump(), "application/json");
     });
@@ -7405,19 +8447,37 @@ int main(int argc, char** argv) {
             return;
         }
         std::string amount_str = body.value("amount", "0");
+        const bool creates = body.contains("program_create");
+        if (creates && !circle_id.empty())
+            throw octra::TxInputError("Program creation runs on a Program address, not a Circle");
+        if (creates && (body.contains("vm_budget") || body.contains("max_fee")))
+            throw octra::TxInputError("Program creation needs an exact OU");
+        if (creates && !octra::program_create::creation_parent(addr))
+            throw octra::TxInputError("this Program address cannot create Programs: the node accepts a creating Program only at an address above the wallet key range, deploy the factory with another nonce or changed code");
         auto bi = get_nonce_balance_for(g_wallet.addr);
         octra::Transaction tx;
         tx.from = g_wallet.addr;
         tx.to_ = circle_id.empty() ? addr : circle_id;
         tx.amount = amount_str;
         tx.nonce = bi.nonce + 1;
-        tx.ou = parse_ou(body, "1000");
+        const auto limits = creates ? std::optional<octra::FeeLimits>() : program_limits(body, circle_id.empty());
+        bool estimate_warning = false;
+        ProgramCreate created;
+        if (creates) {
+            created = program_create_order(body, params_str);
+            tx.ou = created.ou;
+        } else if (!limits) {
+            const auto fee = prepare_call_fee(body, circle_id, addr, method, params_str, amount_str, res, &estimate_warning);
+            if (!fee) return;
+            tx.ou = *fee;
+        }
         tx.timestamp = now_ts();
         tx.op_type = circle_id.empty() ? "program_exec" : "circle_call";
         tx.encrypted_data = method;
-        tx.message = params_str;
-        sign_tx_fields(tx);
-        auto result = submit_tx(tx);
+        tx.message = creates ? created.message : params_str;
+        auto result = submit_program(tx, limits);
+        if (creates && !result.contains("error")) result["program_create"] = created.detail;
+        if (estimate_warning) result["warning"] = "Call work estimate is unavailable, explicit OU was signed";
         if (result.contains("error")) res.status = 500;
         res.set_content(result.dump(), "application/json");
     });
@@ -7637,6 +8697,7 @@ int main(int argc, char** argv) {
     });
 
     svr.Post("/api/relay/request", [](const httplib::Request& req, httplib::Response& res) {
+        WALLET_GUARD
         auto relay = relay_http_post("/request", req.body);
         if (!relay.ok) {
             res.status = relay.status ? relay.status : 502;
@@ -7726,7 +8787,6 @@ int main(int argc, char** argv) {
     svr.Post("/api/fhe/encrypt", [](const httplib::Request& req, httplib::Response& res) {
         WALLET_GUARD
         PVAC_LIFETIME_GUARD
-        res.set_header("Access-Control-Allow-Origin", "*");
         if (!g_pvac_ok) {
             res.status = 500;
             res.set_content(err_json("pvac not available").dump(), "application/json");
@@ -7797,7 +8857,6 @@ int main(int argc, char** argv) {
     svr.Post("/api/circle/fhe/load_pk", [](const httplib::Request& req, httplib::Response& res) {
         WALLET_GUARD
         PVAC_LIFETIME_GUARD
-        res.set_header("Access-Control-Allow-Origin", "*");
         auto body = json::parse(req.body, nullptr, false);
         if (body.is_discarded()) {
             res.status = 400;
@@ -7832,7 +8891,6 @@ int main(int argc, char** argv) {
     svr.Post("/api/circle/fhe/encrypt", [](const httplib::Request& req, httplib::Response& res) {
         WALLET_GUARD
         PVAC_LIFETIME_GUARD
-        res.set_header("Access-Control-Allow-Origin", "*");
         if (!g_pvac_ok) {
             res.status = 500;
             res.set_content(err_json("pvac not available").dump(), "application/json");
@@ -7966,7 +9024,6 @@ int main(int argc, char** argv) {
         if (!octra::circle_cipher_request(req, res)) return;
         WALLET_GUARD
         PVAC_LIFETIME_GUARD
-        res.set_header("Access-Control-Allow-Origin", "*");
         if (!g_pvac_ok) {
             res.status = 500;
             res.set_content(err_json("pvac not available").dump(), "application/json");
@@ -8012,7 +9069,6 @@ int main(int argc, char** argv) {
     svr.Post("/api/circle/fhe/pedersen", [](const httplib::Request& req, httplib::Response& res) {
         WALLET_GUARD
         PVAC_LIFETIME_GUARD
-        res.set_header("Access-Control-Allow-Origin", "*");
         if (!g_pvac_ok) {
             res.status = 500;
             res.set_content(err_json("pvac not available").dump(), "application/json");
@@ -8065,7 +9121,6 @@ int main(int argc, char** argv) {
         if (!octra::circle_cipher_request(req, res)) return;
         WALLET_GUARD
         PVAC_LIFETIME_GUARD
-        res.set_header("Access-Control-Allow-Origin", "*");
         if (!g_pvac_ok) {
             res.status = 500;
             res.set_content(err_json("pvac not available").dump(), "application/json");
@@ -8112,7 +9167,6 @@ int main(int argc, char** argv) {
         if (!octra::circle_cipher_request(req, res)) return;
         WALLET_GUARD
         PVAC_LIFETIME_GUARD
-        res.set_header("Access-Control-Allow-Origin", "*");
         if (!g_pvac_ok) {
             res.status = 500;
             res.set_content(err_json("pvac not available").dump(), "application/json");
@@ -8158,7 +9212,6 @@ int main(int argc, char** argv) {
     svr.Post("/api/circle/fhe/verify_zero", [](const httplib::Request& req, httplib::Response& res) {
         WALLET_GUARD
         std::shared_lock<std::shared_mutex> wallet_lifetime_lock(g_pvac_lifetime_mtx);
-        res.set_header("Access-Control-Allow-Origin", "*");
         if (!g_pvac_ok) {
             res.status = 500;
             res.set_content(err_json("pvac not available").dump(), "application/json");
@@ -8272,7 +9325,6 @@ int main(int argc, char** argv) {
     svr.Post("/api/circle/fhe/verify_bound", [](const httplib::Request& req, httplib::Response& res) {
         WALLET_GUARD
         std::shared_lock<std::shared_mutex> wallet_lifetime_lock(g_pvac_lifetime_mtx);
-        res.set_header("Access-Control-Allow-Origin", "*");
         if (!g_pvac_ok) {
             res.status = 500;
             res.set_content(err_json("pvac not available").dump(), "application/json");
@@ -8403,8 +9455,27 @@ int main(int argc, char** argv) {
         std::string circle_id = req.get_param_value("circle_id");
         if (circle_id.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id required").dump(), "application/json");
+            return;
+        }
+        if (req.get_param_value("work") == "1" && !req.get_param_value("method").empty()) {
+            const auto params = req.get_param_value("params");
+            const auto amount = req.get_param_value("amount");
+            auto measured = measure_call(
+                circle_id,
+                "",
+                req.get_param_value("method"),
+                params.empty() ? "[]" : params,
+                amount.empty() ? "0" : amount);
+            if (!measured.value("ok", false)) {
+                res.status = measured.value("status", 502);
+                res.set_content(measured.dump(), "application/json");
+                return;
+            }
+            const auto quote = g_rpc.call("octra_recommendedFee", json::array({"circle_call"}), 10);
+            measured["call_quote"] = quote.ok ? quote.result : json(nullptr);
+            measured["call_estimate"] = measured["estimate"];
+            res.set_content(measured.dump(), "application/json");
             return;
         }
         octra::RpcClient rpc(current_public_rpc_url());
@@ -8418,11 +9489,9 @@ int main(int argc, char** argv) {
         }
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -8698,7 +9767,6 @@ int main(int argc, char** argv) {
         std::string slot_ref = req.get_param_value("slot_ref");
         if (circle_id.empty() || slot_ref.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and slot_ref required").dump(), "application/json");
             return;
         }
@@ -8711,11 +9779,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_slot_policy", circle_id, slot_ref));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -8725,7 +9791,6 @@ int main(int argc, char** argv) {
         std::string state_ref = req.get_param_value("state_ref");
         if (circle_id.empty() || state_ref.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and state_ref required").dump(), "application/json");
             return;
         }
@@ -8738,11 +9803,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_state_policy", circle_id, state_ref));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -8752,7 +9815,6 @@ int main(int argc, char** argv) {
         std::string state_ref = req.get_param_value("state_ref");
         if (circle_id.empty() || state_ref.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and state_ref required").dump(), "application/json");
             return;
         }
@@ -8765,11 +9827,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_state_descriptor", circle_id, state_ref));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -8779,7 +9839,6 @@ int main(int argc, char** argv) {
         std::string state_ref = req.get_param_value("state_ref");
         if (circle_id.empty() || state_ref.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and state_ref required").dump(), "application/json");
             return;
         }
@@ -8792,11 +9851,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_balance_cell", circle_id, state_ref));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -8806,7 +9863,6 @@ int main(int argc, char** argv) {
         std::string state_ref = req.get_param_value("state_ref");
         if (circle_id.empty() || state_ref.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and state_ref required").dump(), "application/json");
             return;
         }
@@ -8819,11 +9875,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_register_cell", circle_id, state_ref));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -8833,7 +9887,6 @@ int main(int argc, char** argv) {
         std::string subject_addr = req.get_param_value("subject_addr");
         if (circle_id.empty() || subject_addr.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and subject_addr required").dump(), "application/json");
             return;
         }
@@ -8846,11 +9899,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_balance_binding", circle_id, subject_addr));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -8860,7 +9911,6 @@ int main(int argc, char** argv) {
         std::string register_ref = req.get_param_value("register_ref");
         if (circle_id.empty() || register_ref.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and register_ref required").dump(), "application/json");
             return;
         }
@@ -8873,11 +9923,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_register_binding", circle_id, register_ref));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -8887,7 +9935,6 @@ int main(int argc, char** argv) {
         std::string workflow_ref = req.get_param_value("workflow_ref");
         if (circle_id.empty() || workflow_ref.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and workflow_ref required").dump(), "application/json");
             return;
         }
@@ -8900,11 +9947,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_balance_workflow", circle_id, workflow_ref));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -8914,7 +9959,6 @@ int main(int argc, char** argv) {
         std::string workflow_ref = req.get_param_value("workflow_ref");
         if (circle_id.empty() || workflow_ref.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and workflow_ref required").dump(), "application/json");
             return;
         }
@@ -8927,11 +9971,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_register_workflow", circle_id, workflow_ref));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -8941,7 +9983,6 @@ int main(int argc, char** argv) {
         std::string object_ref = req.get_param_value("object_ref");
         if (circle_id.empty() || object_ref.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and object_ref required").dump(), "application/json");
             return;
         }
@@ -8954,11 +9995,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_object_summary", circle_id, object_ref));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -8968,7 +10007,6 @@ int main(int argc, char** argv) {
         std::string object_ref = req.get_param_value("object_ref");
         if (circle_id.empty() || object_ref.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and object_ref required").dump(), "application/json");
             return;
         }
@@ -8981,11 +10019,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_object_members", circle_id, object_ref));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -8995,7 +10031,6 @@ int main(int argc, char** argv) {
         std::string object_ref = req.get_param_value("object_ref");
         if (circle_id.empty() || object_ref.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and object_ref required").dump(), "application/json");
             return;
         }
@@ -9008,11 +10043,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_object_detail", circle_id, object_ref));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -9023,7 +10056,6 @@ int main(int argc, char** argv) {
         std::string member_ref = req.get_param_value("member_ref");
         if (circle_id.empty() || object_ref.empty() || member_ref.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id, object_ref and member_ref required").dump(), "application/json");
             return;
         }
@@ -9037,11 +10069,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_object_member", circle_id, object_ref + "|" + member_ref));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -9050,7 +10080,6 @@ int main(int argc, char** argv) {
         std::string circle_id = req.get_param_value("circle_id");
         if (circle_id.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id required").dump(), "application/json");
             return;
         }
@@ -9062,11 +10091,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_object_refs", circle_id));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -9075,7 +10102,6 @@ int main(int argc, char** argv) {
         std::string circle_id = req.get_param_value("circle_id");
         if (circle_id.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id required").dump(), "application/json");
             return;
         }
@@ -9087,11 +10113,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_object_list", circle_id));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -9102,7 +10126,6 @@ int main(int argc, char** argv) {
         json body = json::parse(req.body, nullptr, false);
         if (body.is_discarded()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("invalid json").dump(), "application/json");
             return;
         }
@@ -9116,7 +10139,6 @@ int main(int argc, char** argv) {
             || !body.contains("allow_detach") || !body["allow_detach"].is_boolean()
             || !body.contains("allow_root_state_rotation") || !body["allow_root_state_rotation"].is_boolean()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id, object_ref, transition_mode, required_proof_kind, member_quorum, allow_detach, and allow_root_state_rotation required").dump(), "application/json");
             return;
         }
@@ -9137,9 +10159,9 @@ int main(int argc, char** argv) {
             "define_object_policy_native",
             params,
             body,
-            "1000");
+            res);
+        if (result.is_null()) return;
         if (result.contains("error")) res.status = 500;
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(result.dump(), "application/json");
     });
 
@@ -9150,7 +10172,6 @@ int main(int argc, char** argv) {
         json body = json::parse(req.body, nullptr, false);
         if (body.is_discarded()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("invalid json").dump(), "application/json");
             return;
         }
@@ -9162,7 +10183,6 @@ int main(int argc, char** argv) {
         std::string status = body.value("status", "");
         if (circle_id.empty() || object_ref.empty() || state_ref.empty() || transition_ref.empty() || status.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id, object_ref, state_ref, transition_ref, and status required").dump(), "application/json");
             return;
         }
@@ -9173,9 +10193,9 @@ int main(int argc, char** argv) {
             "bind_object_native",
             params,
             body,
-            "1000");
+            res);
+        if (result.is_null()) return;
         if (result.contains("error")) res.status = 500;
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(result.dump(), "application/json");
     });
 
@@ -9186,7 +10206,6 @@ int main(int argc, char** argv) {
         json body = json::parse(req.body, nullptr, false);
         if (body.is_discarded()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("invalid json").dump(), "application/json");
             return;
         }
@@ -9202,7 +10221,6 @@ int main(int argc, char** argv) {
         if (circle_id.empty() || object_ref.empty() || member_ref.empty() || state_ref.empty()
             || member_kind.empty() || state_class.empty() || codec.empty() || status.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id, object_ref, member_ref, state_ref, member_kind, state_class, codec, and status required").dump(), "application/json");
             return;
         }
@@ -9213,9 +10231,9 @@ int main(int argc, char** argv) {
             "attach_object_member_native",
             params,
             body,
-            "1000");
+            res);
+        if (result.is_null()) return;
         if (result.contains("error")) res.status = 500;
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(result.dump(), "application/json");
     });
 
@@ -9226,7 +10244,6 @@ int main(int argc, char** argv) {
         json body = json::parse(req.body, nullptr, false);
         if (body.is_discarded()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("invalid json").dump(), "application/json");
             return;
         }
@@ -9236,7 +10253,6 @@ int main(int argc, char** argv) {
         std::string member_ref = body.value("member_ref", "");
         if (circle_id.empty() || object_ref.empty() || member_ref.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id, object_ref, and member_ref required").dump(), "application/json");
             return;
         }
@@ -9247,9 +10263,9 @@ int main(int argc, char** argv) {
             "detach_object_member_native",
             params,
             body,
-            "1000");
+            res);
+        if (result.is_null()) return;
         if (result.contains("error")) res.status = 500;
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(result.dump(), "application/json");
     });
 
@@ -9260,7 +10276,6 @@ int main(int argc, char** argv) {
         json body = json::parse(req.body, nullptr, false);
         if (body.is_discarded()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("invalid json").dump(), "application/json");
             return;
         }
@@ -9273,7 +10288,6 @@ int main(int argc, char** argv) {
         std::string intent_id = body.value("intent_id", "");
         if (circle_id.empty() || transition_ref.empty() || object_ref.empty() || next_state_ref.empty() || status.empty() || intent_id.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id, transition_ref, object_ref, next_state_ref, status, and intent_id required").dump(), "application/json");
             return;
         }
@@ -9295,9 +10309,9 @@ int main(int argc, char** argv) {
             "apply_object_transition_native",
             params,
             body,
-            "1000");
+            res);
+        if (result.is_null()) return;
         if (result.contains("error")) res.status = 500;
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(result.dump(), "application/json");
     });
 
@@ -9306,7 +10320,6 @@ int main(int argc, char** argv) {
         std::string circle_id = req.get_param_value("circle_id");
         if (circle_id.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id required").dump(), "application/json");
             return;
         }
@@ -9318,11 +10331,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_transport_policy", circle_id));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -9331,7 +10342,6 @@ int main(int argc, char** argv) {
         std::string circle_id = req.get_param_value("circle_id");
         if (circle_id.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id required").dump(), "application/json");
             return;
         }
@@ -9343,11 +10353,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_hfhe_policy", circle_id));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -9357,7 +10365,6 @@ int main(int argc, char** argv) {
         std::string key_id = req.get_param_value("key_id");
         if (circle_id.empty() || key_id.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and key_id required").dump(), "application/json");
             return;
         }
@@ -9370,11 +10377,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_key_policy", circle_id, key_id));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -9384,7 +10389,6 @@ int main(int argc, char** argv) {
         std::string intent_id = req.get_param_value("intent_id");
         if (circle_id.empty() || intent_id.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and intent_id required").dump(), "application/json");
             return;
         }
@@ -9397,11 +10401,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_outbox_intent", circle_id, intent_id));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -9411,7 +10413,6 @@ int main(int argc, char** argv) {
         std::string intent_id = req.get_param_value("intent_id");
         if (circle_id.empty() || intent_id.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and intent_id required").dump(), "application/json");
             return;
         }
@@ -9424,11 +10425,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_outbox_claim", circle_id, intent_id));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -9438,7 +10437,6 @@ int main(int argc, char** argv) {
         std::string intent_id = req.get_param_value("intent_id");
         if (circle_id.empty() || intent_id.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and intent_id required").dump(), "application/json");
             return;
         }
@@ -9451,11 +10449,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_outbox_status", circle_id, intent_id));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -9465,7 +10461,6 @@ int main(int argc, char** argv) {
         std::string intent_id = req.get_param_value("intent_id");
         if (circle_id.empty() || intent_id.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and intent_id required").dump(), "application/json");
             return;
         }
@@ -9478,11 +10473,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_ingress_packet", circle_id, intent_id));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -9491,7 +10484,6 @@ int main(int argc, char** argv) {
         std::string path = req.get_param_value("path");
         if (circle_id.empty() || path.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and path required").dump(), "application/json");
             return;
         }
@@ -9499,11 +10491,9 @@ int main(int argc, char** argv) {
         auto r = octra::resolve_circle_asset(rpc, circle_id, path);
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -9513,7 +10503,6 @@ int main(int argc, char** argv) {
         std::string path = req.get_param_value("path");
         if (circle_id.empty() || path.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and path required").dump(), "application/json");
             return;
         }
@@ -9521,7 +10510,6 @@ int main(int argc, char** argv) {
         std::string path_error;
         if (!circle_asset_path(path, asset_path, path_error)) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(path_error).dump(), "application/json");
             return;
         }
@@ -9534,11 +10522,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_asset_ciphertext", circle_id, "path|" + asset_path));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -9548,7 +10534,6 @@ int main(int argc, char** argv) {
         std::string resource_key = req.get_param_value("resource_key");
         if (circle_id.empty() || resource_key.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and resource_key required").dump(), "application/json");
             return;
         }
@@ -9561,11 +10546,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_asset_ciphertext_by_resource_key", circle_id, "resource_key|" + resource_key));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -9575,7 +10558,6 @@ int main(int argc, char** argv) {
         std::string slot_ref = req.get_param_value("slot_ref");
         if (circle_id.empty() || slot_ref.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and slot_ref required").dump(), "application/json");
             return;
         }
@@ -9588,11 +10570,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_asset_ciphertext_by_slot_ref", circle_id, "slot_ref|" + slot_ref));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -9602,7 +10582,6 @@ int main(int argc, char** argv) {
         std::string state_ref = req.get_param_value("state_ref");
         if (circle_id.empty() || state_ref.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id and state_ref required").dump(), "application/json");
             return;
         }
@@ -9615,11 +10594,9 @@ int main(int argc, char** argv) {
             sign_circle_read_request("octra_circle_asset_ciphertext_by_state_ref", circle_id, "state_ref|" + state_ref));
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_content(r.result.dump(), "application/json");
     });
 
@@ -9627,7 +10604,6 @@ int main(int argc, char** argv) {
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -9652,6 +10628,11 @@ int main(int argc, char** argv) {
         std::string privacy_class = read_string_or("privacy_class", "sealed");
         std::string browser_mode = read_string_or("browser_mode", "native_sealed");
         std::string resource_mode = read_string_or("resource_mode", "sealed_read");
+        if (!octra::circle_deploy_allowed(privacy_class, resource_mode)) {
+            res.status = 400;
+            res.set_content(err_json("private circle cannot publish resources").dump(), "application/json");
+            return;
+        }
         std::string code_b64 = read_optional_string("code_b64");
         std::string policy_hash = read_optional_string("policy_hash");
         std::string members_root = read_optional_string("members_root");
@@ -9756,7 +10737,7 @@ int main(int argc, char** argv) {
         if (!caller_circle_id.empty() && caller_circle_id != derived_circle_id) {
             res.status = 400;
             json err;
-            err["error"] = "circle_id mismatch with derived address; omit circle_id to auto-derive";
+            err["error"] = "circle_id mismatch with derived address, omit circle_id to auto-derive";
             err["caller_circle_id"] = caller_circle_id;
             err["derived_circle_id"] = derived_circle_id;
             res.set_content(err.dump(), "application/json");
@@ -9786,7 +10767,6 @@ int main(int argc, char** argv) {
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -9829,7 +10809,6 @@ int main(int argc, char** argv) {
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -9876,6 +10855,13 @@ int main(int argc, char** argv) {
             res.set_content(err_json("provide exactly one of path, slot_ref, or state_ref").dump(), "application/json");
             return;
         }
+        std::string asset_path;
+        std::string path_error;
+        if (!path.empty() && (!circle_asset_path(path, asset_path, path_error) || asset_path == "/")) {
+            res.status = 400;
+            res.set_content(err_json(path_error.empty() ? "invalid circle asset path" : path_error).dump(), "application/json");
+            return;
+        }
         if (ciphertext_b64.size() > CIRCLE_ASSET_MAX_B64_BYTES) {
             res.status = 400;
             res.set_content(err_json("circle asset body exceeds max encoded size").dump(), "application/json");
@@ -9893,7 +10879,7 @@ int main(int argc, char** argv) {
         tx.op_type = "circle_asset_put_encrypted";
         tx.encrypted_data = ciphertext_b64;
         json payload;
-        if (!path.empty()) payload["path"] = path;
+        if (!asset_path.empty()) payload["path"] = asset_path;
         if (!slot_ref.empty()) payload["slot_ref"] = slot_ref;
         if (!state_ref.empty()) payload["state_ref"] = state_ref;
         payload["content_type"] = content_type;
@@ -9915,7 +10901,6 @@ int main(int argc, char** argv) {
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -9971,7 +10956,6 @@ int main(int argc, char** argv) {
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -10051,7 +11035,6 @@ int main(int argc, char** argv) {
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -10117,7 +11100,6 @@ int main(int argc, char** argv) {
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -10160,7 +11142,6 @@ int main(int argc, char** argv) {
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -10245,7 +11226,6 @@ int main(int argc, char** argv) {
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -10328,7 +11308,6 @@ int main(int argc, char** argv) {
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -10379,7 +11358,6 @@ int main(int argc, char** argv) {
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -10432,7 +11410,6 @@ int main(int argc, char** argv) {
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -10471,7 +11448,6 @@ int main(int argc, char** argv) {
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -10509,7 +11485,6 @@ int main(int argc, char** argv) {
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -10546,7 +11521,6 @@ int main(int argc, char** argv) {
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -10583,7 +11557,6 @@ int main(int argc, char** argv) {
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -10622,133 +11595,152 @@ int main(int argc, char** argv) {
 
     svr.Post("/api/circle/relay_claim", [](const httplib::Request& req, httplib::Response& res) {
         WALLET_GUARD
-        std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
             res.set_content(err_json("invalid json").dump(), "application/json");
             return;
         }
-        if (!wallet_pin_ok(body, res)) return;
-        std::string circle_id = body.value("circle_id", "");
-        std::string intent_id = body.value("intent_id", "");
-        std::string claim_epoch;
-        std::string claim_expiry_epoch;
-        if (body.contains("claim_epoch")) {
-            claim_epoch = body["claim_epoch"].is_string()
-              ? body["claim_epoch"].get<std::string>()
-              : std::to_string(body["claim_epoch"].get<long long>());
+        std::string circle_id;
+        std::string intent_id;
+        std::optional<int64_t> fixed;
+        std::optional<int64_t> chosen_expiry;
+        std::optional<int64_t> intent_expiry;
+        int64_t window = octra::circle_relay::claim_window;
+        std::string ou;
+        std::optional<WalletRead> read;
+        {
+            std::lock_guard<std::mutex> lock(g_mtx);
+            if (!wallet_pin_ok(body, res)) return;
+            circle_id = body.value("circle_id", "");
+            intent_id = body.value("intent_id", "");
+            fixed = octra::circle_relay::field_epoch(body, "claim_epoch");
+            chosen_expiry = octra::circle_relay::field_epoch(body, "claim_expiry_epoch");
+            if (circle_id.empty() || intent_id.empty()
+                || (body.contains("claim_epoch") && !fixed)
+                || (body.contains("claim_expiry_epoch") && !chosen_expiry)) {
+                res.status = 400;
+                res.set_content(err_json("circle_id and intent_id required, claim_epoch and claim_expiry_epoch must be epochs when given").dump(), "application/json");
+                return;
+            }
+            if (!chosen_expiry) {
+                octra::RpcClient rpc(current_public_rpc_url());
+                const auto policy = rpc.circle_transport_policy_auth(circle_id, g_wallet.addr, g_wallet.pub_b64,
+                    sign_circle_read_request("octra_circle_transport_policy", circle_id));
+                if (policy.ok && policy.result.is_object() && policy.result.contains("policy")
+                    && policy.result["policy"].is_object() && policy.result["policy"].contains("max_claim_window_epochs")) {
+                    const auto most = octra::circle_relay::epoch_value(policy.result["policy"]["max_claim_window_epochs"]);
+                    if (most && *most > 0) window = std::min(window, *most);
+                }
+                const auto intent = rpc.circle_outbox_intent_auth(circle_id, intent_id, g_wallet.addr, g_wallet.pub_b64,
+                    sign_circle_read_request("octra_circle_outbox_intent", circle_id, intent_id));
+                if (intent.ok && intent.result.is_object() && intent.result.contains("intent")
+                    && intent.result["intent"].is_object() && intent.result["intent"].contains("expiry_epoch"))
+                    intent_expiry = octra::circle_relay::epoch_value(intent.result["intent"]["expiry_epoch"]);
+            }
+            ou = parse_ou(body, metadata_ou("circle_relay_claim", "3000"));
+            read = WalletRead{g_wallet.addr, network_snapshot().rpc_url, g_wallet_generation};
         }
-        if (body.contains("claim_expiry_epoch")) {
-            claim_expiry_epoch = body["claim_expiry_epoch"].is_string()
-              ? body["claim_expiry_epoch"].get<std::string>()
-              : std::to_string(body["claim_expiry_epoch"].get<long long>());
-        }
-        if (circle_id.empty() || intent_id.empty() || claim_epoch.empty() || claim_expiry_epoch.empty()) {
-            res.status = 400;
-            res.set_content(err_json("circle_id, intent_id, claim_epoch, and claim_expiry_epoch required").dump(), "application/json");
-            return;
-        }
-        const std::string subject =
-            "octra_circle_relay_claim|" + circle_id + "|" + intent_id + "|" +
-            g_wallet.addr + "|" + claim_epoch + "|" + claim_expiry_epoch;
-        const std::string signature = octra::ed25519_sign_detached(
-            reinterpret_cast<const uint8_t*>(subject.data()),
-            subject.size(),
-            g_wallet.sk);
-        json payload;
-        payload["intent_id"] = intent_id;
-        payload["relay_id"] = g_wallet.addr;
-        payload["claim_epoch"] = claim_epoch;
-        payload["claim_expiry_epoch"] = claim_expiry_epoch;
-        payload["signature"] = signature;
-        auto bi = get_nonce_balance_for(g_wallet.addr);
-        octra::Transaction tx;
-        tx.from = g_wallet.addr;
-        tx.to_ = circle_id;
-        tx.amount = "0";
-        tx.nonce = bi.nonce + 1;
-        tx.ou = parse_ou(body, "2000");
-        tx.timestamp = now_ts();
-        tx.op_type = "circle_relay_claim";
-        tx.message = payload.dump();
-        sign_tx_fields(tx);
-        auto result = submit_tx(tx);
+        const auto build = [&](int64_t epoch) {
+            const auto expiry = chosen_expiry ? *chosen_expiry : octra::circle_relay::claim_expiry(epoch, window, intent_expiry);
+            const auto subject = octra::circle_relay::claim_subject(circle_id, intent_id, g_wallet.addr, epoch, expiry);
+            json payload;
+            payload["intent_id"] = intent_id;
+            payload["relay_id"] = g_wallet.addr;
+            payload["claim_epoch"] = std::to_string(epoch);
+            payload["claim_expiry_epoch"] = std::to_string(expiry);
+            payload["signature"] = octra::ed25519_sign_detached(
+                reinterpret_cast<const uint8_t*>(subject.data()), subject.size(), g_wallet.sk);
+            auto bi = get_nonce_balance_for(g_wallet.addr);
+            octra::Transaction tx;
+            tx.from = g_wallet.addr;
+            tx.to_ = circle_id;
+            tx.amount = "0";
+            tx.nonce = bi.nonce + 1;
+            tx.ou = ou;
+            tx.timestamp = now_ts();
+            tx.op_type = "circle_relay_claim";
+            tx.message = payload.dump();
+            return tx;
+        };
+        auto result = submit_epoch_order(*read, "claim_epoch", "circle_relay_claim_epoch_invalid", fixed, build);
         if (result.contains("error")) res.status = 500;
         res.set_content(result.dump(), "application/json");
     });
 
     svr.Post("/api/circle/relay_cancel", [](const httplib::Request& req, httplib::Response& res) {
         WALLET_GUARD
-        std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
             res.set_content(err_json("invalid json").dump(), "application/json");
             return;
         }
-        if (!wallet_pin_ok(body, res)) return;
-        std::string circle_id = body.value("circle_id", "");
-        std::string intent_id = body.value("intent_id", "");
-        std::string related_key_id = body.value("related_key_id", "");
-        std::string cancel_epoch;
-        if (body.contains("cancel_epoch")) {
-            cancel_epoch = body["cancel_epoch"].is_string()
-              ? body["cancel_epoch"].get<std::string>()
-              : std::to_string(body["cancel_epoch"].get<long long>());
+        std::string circle_id;
+        std::string intent_id;
+        std::string related_key_id;
+        std::string reason;
+        std::optional<int64_t> fixed;
+        std::string ou;
+        std::optional<WalletRead> read;
+        {
+            std::lock_guard<std::mutex> lock(g_mtx);
+            if (!wallet_pin_ok(body, res)) return;
+            circle_id = body.value("circle_id", "");
+            intent_id = body.value("intent_id", "");
+            related_key_id = body.value("related_key_id", "");
+            reason = body.value("reason", "relay_cancelled");
+            fixed = octra::circle_relay::field_epoch(body, "cancel_epoch");
+            const std::array<std::string, 9> allowed_reasons = {
+                "relay_cancelled",
+                "owner_cancelled",
+                "intent_expired",
+                "claim_expired",
+                "claim_set_exhausted",
+                "delivery_key_inactive",
+                "delivery_key_expired",
+                "delivery_key_revoked",
+                "delivery_key_erased"
+            };
+            if (circle_id.empty() || intent_id.empty() || (body.contains("cancel_epoch") && !fixed)) {
+                res.status = 400;
+                res.set_content(err_json("circle_id and intent_id required, cancel_epoch must be an epoch when given").dump(), "application/json");
+                return;
+            }
+            if (std::find(allowed_reasons.begin(), allowed_reasons.end(), reason) == allowed_reasons.end()) {
+                res.status = 400;
+                res.set_content(err_json("invalid relay cancel reason").dump(), "application/json");
+                return;
+            }
+            ou = parse_ou(body, metadata_ou("circle_relay_cancel", "3000"));
+            read = WalletRead{g_wallet.addr, network_snapshot().rpc_url, g_wallet_generation};
         }
-        std::string reason = body.value("reason", "relay_cancelled");
-        const std::array<std::string, 9> allowed_reasons = {
-            "relay_cancelled",
-            "owner_cancelled",
-            "intent_expired",
-            "claim_expired",
-            "claim_set_exhausted",
-            "delivery_key_inactive",
-            "delivery_key_expired",
-            "delivery_key_revoked",
-            "delivery_key_erased"
+        const auto build = [&](int64_t epoch) {
+            const auto subject = octra::circle_relay::cancel_subject(
+                circle_id, intent_id, g_wallet.addr, epoch, reason, related_key_id);
+            json payload;
+            payload["intent_id"] = intent_id;
+            payload["relay_id"] = g_wallet.addr;
+            payload["cancel_epoch"] = std::to_string(epoch);
+            payload["reason"] = reason;
+            payload["signature"] = octra::ed25519_sign_detached(
+                reinterpret_cast<const uint8_t*>(subject.data()), subject.size(), g_wallet.sk);
+            if (!related_key_id.empty()) payload["related_key_id"] = related_key_id;
+            auto bi = get_nonce_balance_for(g_wallet.addr);
+            octra::Transaction tx;
+            tx.from = g_wallet.addr;
+            tx.to_ = circle_id;
+            tx.amount = "0";
+            tx.nonce = bi.nonce + 1;
+            tx.ou = ou;
+            tx.timestamp = now_ts();
+            tx.op_type = "circle_relay_cancel";
+            tx.message = payload.dump();
+            return tx;
         };
-        if (circle_id.empty() || intent_id.empty() || cancel_epoch.empty()) {
-            res.status = 400;
-            res.set_content(err_json("circle_id, intent_id, and cancel_epoch required").dump(), "application/json");
-            return;
-        }
-        if (std::find(allowed_reasons.begin(), allowed_reasons.end(), reason) == allowed_reasons.end()) {
-            res.status = 400;
-            res.set_content(err_json("invalid relay cancel reason").dump(), "application/json");
-            return;
-        }
-        const std::string subject =
-            "octra_circle_relay_cancel|" + circle_id + "|" + intent_id + "|" +
-            g_wallet.addr + "|" + cancel_epoch + "|" + reason + "|" + related_key_id;
-        const std::string signature = octra::ed25519_sign_detached(
-            reinterpret_cast<const uint8_t*>(subject.data()),
-            subject.size(),
-            g_wallet.sk);
-        json payload;
-        payload["intent_id"] = intent_id;
-        payload["relay_id"] = g_wallet.addr;
-        payload["cancel_epoch"] = cancel_epoch;
-        payload["reason"] = reason;
-        payload["signature"] = signature;
-        if (!related_key_id.empty()) payload["related_key_id"] = related_key_id;
-        auto bi = get_nonce_balance_for(g_wallet.addr);
-        octra::Transaction tx;
-        tx.from = g_wallet.addr;
-        tx.to_ = circle_id;
-        tx.amount = "0";
-        tx.nonce = bi.nonce + 1;
-        tx.ou = parse_ou(body, "2000");
-        tx.timestamp = now_ts();
-        tx.op_type = "circle_relay_cancel";
-        tx.message = payload.dump();
-        sign_tx_fields(tx);
-        auto result = submit_tx(tx);
+        auto result = submit_epoch_order(*read, "cancel_epoch", "circle_relay_cancel_epoch_invalid", fixed, build);
         if (result.contains("error")) res.status = 500;
         res.set_content(result.dump(), "application/json");
     });
@@ -10757,7 +11749,6 @@ int main(int argc, char** argv) {
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -10824,7 +11815,6 @@ int main(int argc, char** argv) {
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
         const octra::RpcOnce once;
-        res.set_header("Access-Control-Allow-Origin", "*");
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -10833,30 +11823,35 @@ int main(int argc, char** argv) {
         }
         if (!wallet_pin_ok(body, res)) return;
         std::string circle_id = body.value("circle_id", "");
-        std::string intent_id = body.value("intent_id", "");
-        std::string relay_id = body.value("relay_id", "");
-        std::string response_payload_hash = body.value("response_payload_hash", "");
-        std::string response_ciphertext_blob_hash = body.value("response_ciphertext_blob_hash", "");
-        std::string external_receipt_hash = body.value("external_receipt_hash", "");
-        std::string signature = body.value("signature", "");
-        auto read_required_scalar = [&](const char* key) -> std::string {
-            if (!body.contains(key)) {
-                return "";
-            }
-            if (body[key].is_string()) {
-                return body[key].get<std::string>();
-            }
-            if (body[key].is_number_integer()) {
-                return std::to_string(body[key].get<long long>());
-            }
-            return "";
-        };
-        std::string ingress_nonce = read_required_scalar("ingress_nonce");
-        std::string response_size_bytes = read_required_scalar("response_size_bytes");
-        int result_code = body.value("result_code", 0);
-        if (circle_id.empty() || intent_id.empty() || relay_id.empty() || ingress_nonce.empty() || response_payload_hash.empty() || response_size_bytes.empty() || signature.empty()) {
+        octra::circle_relay::Ingress packet;
+        packet.intent = body.value("intent_id", "");
+        packet.relay = body.value("relay_id", g_wallet.addr);
+        packet.payload_hash = body.value("response_payload_hash", "");
+        packet.blob_hash = body.value("response_ciphertext_blob_hash", "");
+        packet.receipt_hash = body.value("external_receipt_hash", "");
+        const auto nonce = octra::circle_relay::field_epoch(body, "ingress_nonce");
+        const auto size = octra::circle_relay::field_epoch(body, "response_size_bytes");
+        if (circle_id.empty() || packet.intent.empty() || !nonce || !size
+            || !octra::circle_relay::hex_digest(packet.payload_hash)
+            || (body.contains("result_code") && !body["result_code"].is_number_integer())) {
             res.status = 400;
-            res.set_content(err_json("circle_id, intent_id, relay_id, ingress_nonce, response_payload_hash, response_size_bytes, and signature required").dump(), "application/json");
+            res.set_content(err_json("circle_id, intent_id, ingress_nonce, response_payload_hash (64 hex), and response_size_bytes required").dump(), "application/json");
+            return;
+        }
+        if (packet.relay != g_wallet.addr) {
+            res.status = 400;
+            res.set_content(err_json("relay_id must be this wallet, the node accepts an ingress commit only from its relay").dump(), "application/json");
+            return;
+        }
+        packet.nonce = *nonce;
+        packet.size = *size;
+        packet.code = body.value("result_code", 0);
+        const auto subject = packet.subject(circle_id);
+        const auto signature = octra::ed25519_sign_detached(
+            reinterpret_cast<const uint8_t*>(subject.data()), subject.size(), g_wallet.sk);
+        if (body.contains("signature") && body["signature"] != signature) {
+            res.status = 400;
+            res.set_content(err_json("signature differs from this wallet's ingress signature").dump(), "application/json");
             return;
         }
         auto bi = get_nonce_balance_for(g_wallet.addr);
@@ -10865,20 +11860,51 @@ int main(int argc, char** argv) {
         tx.to_ = circle_id;
         tx.amount = "0";
         tx.nonce = bi.nonce + 1;
-        tx.ou = parse_ou(body, "3000");
+        tx.ou = parse_ou(body, metadata_ou("circle_ingress_commit", "3000"));
         tx.timestamp = now_ts();
         tx.op_type = "circle_ingress_commit";
-        json payload;
-        payload["intent_id"] = intent_id;
-        payload["relay_id"] = relay_id;
-        payload["ingress_nonce"] = ingress_nonce;
-        payload["result_code"] = result_code;
-        payload["response_payload_hash"] = response_payload_hash;
-        payload["response_size_bytes"] = response_size_bytes;
-        payload["signature"] = signature;
-        if (!response_ciphertext_blob_hash.empty()) payload["response_ciphertext_blob_hash"] = response_ciphertext_blob_hash;
-        if (!external_receipt_hash.empty()) payload["external_receipt_hash"] = external_receipt_hash;
-        tx.message = payload.dump();
+        tx.message = packet.payload(signature).dump();
+        sign_tx_fields(tx);
+        auto result = submit_tx(tx);
+        if (result.contains("error")) res.status = 500;
+        res.set_content(result.dump(), "application/json");
+    });
+
+    svr.Post("/api/circle/owner", [](const httplib::Request& req, httplib::Response& res) {
+        WALLET_GUARD
+        std::lock_guard<std::mutex> lock(g_mtx);
+        const octra::RpcOnce once;
+        json body;
+        try { body = json::parse(req.body); } catch (...) {
+            res.status = 400;
+            res.set_content(err_json("invalid json").dump(), "application/json");
+            return;
+        }
+        if (!wallet_pin_ok(body, res)) return;
+        const auto circle_id = body.value("circle_id", "");
+        const auto action = body.value("action", "");
+        const auto next = body.value("new_owner", "");
+        const auto message = octra::circle_relay::owner_message(action, next);
+        if (circle_id.empty() || !message || (action == "offer" && !octra::program_cli::valid_address(next))) {
+            res.status = 400;
+            res.set_content(err_json("circle_id and action required: offer with new_owner, accept, or renounce").dump(), "application/json");
+            return;
+        }
+        if (action == "renounce" && body.value("confirm_renounce", false) != true) {
+            res.status = 400;
+            res.set_content(err_json("renounce leaves the Circle without an owner forever, set confirm_renounce to true").dump(), "application/json");
+            return;
+        }
+        auto bi = get_nonce_balance_for(g_wallet.addr);
+        octra::Transaction tx;
+        tx.from = g_wallet.addr;
+        tx.to_ = circle_id;
+        tx.amount = "0";
+        tx.nonce = bi.nonce + 1;
+        tx.ou = parse_ou(body, metadata_ou("circle_owner", "1000"));
+        tx.timestamp = now_ts();
+        tx.op_type = "circle_owner";
+        tx.message = *message;
         sign_tx_fields(tx);
         auto result = submit_tx(tx);
         if (result.contains("error")) res.status = 500;
@@ -10891,7 +11917,6 @@ int main(int argc, char** argv) {
         std::string path = raw_path.empty() ? "/index.html" : raw_path;
         if (circle_id.empty()) {
             res.status = 400;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json("circle_id required").dump(), "application/json");
             return;
         }
@@ -10902,7 +11927,6 @@ int main(int argc, char** argv) {
             const std::string location =
                 "/circles.html?uri=" + httplib::detail::encode_query_param(uri);
             res.status = 302;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_header("Cache-Control", "no-store");
             res.set_header("Location", location);
             return;
@@ -10910,7 +11934,6 @@ int main(int argc, char** argv) {
         auto r = octra::resolve_circle_asset(rpc, circle_id, path);
         if (!r.ok) {
             res.status = 404;
-            res.set_header("Access-Control-Allow-Origin", "*");
             res.set_content(err_json(r.error).dump(), "application/json");
             return;
         }
@@ -10950,7 +11973,6 @@ int main(int argc, char** argv) {
         }
         auto raw = octra::base64_decode(body_b64);
         std::string body(raw.begin(), raw.end());
-        res.set_header("Access-Control-Allow-Origin", "*");
         res.set_header("Cache-Control", "no-store");
         res.set_header("X-Content-Type-Options", "nosniff");
         if (serve_inline_allowed(media_type, req)) {
@@ -11080,36 +12102,45 @@ int main(int argc, char** argv) {
             return;
         }
 
-        std::string from_addr;
+        std::unique_lock<std::mutex> lock(g_mtx);
+        if (!g_wallet_loaded) {
+            res.status = 503;
+            res.set_content(err_json("no wallet loaded").dump(), "application/json");
+            return;
+        }
+        if (!wallet_pin_ok(body, res)) return;
+        const auto limits = program_limits(body, true);
+        const auto from_addr = g_wallet.addr;
+        const auto params = octra::token_params(to, amount_str);
         std::string from_pub_b64;
         ScopedSecret64 from_sk;
-        {
-            std::lock_guard<std::mutex> lock(g_mtx);
-            if (!g_wallet_loaded) {
-                res.status = 503;
-                res.set_content(err_json("no wallet loaded").dump(), "application/json");
-                return;
-            }
-            if (!wallet_pin_ok(body, res)) return;
-            from_addr = g_wallet.addr;
+        octra::Transaction tx;
+        bool estimate_warning = false;
+        if (!limits) {
+            const auto fee = prepare_call_fee(body, "", token, "transfer", params, "0", res, &estimate_warning);
+            if (!fee) return;
+            tx.ou = *fee;
             from_pub_b64 = g_wallet.pub_b64;
             std::memcpy(from_sk.data(), g_wallet.sk, 64);
+            lock.unlock();
         }
 
         auto bi = get_nonce_balance_for(from_addr);
         int nonce = bi.nonce;
-        octra::Transaction tx;
         tx.from = from_addr;
         tx.to_ = token;
         tx.amount = "0";
         tx.nonce = nonce + 1;
-        tx.ou = parse_ou(body, "1000");
         tx.timestamp = now_ts();
         tx.op_type = "call";
         tx.encrypted_data = "transfer";
-        tx.message = octra::token_params(to, amount_str);
-        sign_tx_fields_for(tx, from_pub_b64, from_sk.data());
-        auto result = submit_tx_for_addr(tx, from_addr);
+        tx.message = params;
+        auto result = [&] {
+            if (limits) return submit_program(tx, limits);
+            sign_tx_fields_for(tx, from_pub_b64, from_sk.data());
+            return submit_tx_for_addr(tx, from_addr);
+        }();
+        if (estimate_warning) result["warning"] = "Call work estimate is unavailable, explicit OU was signed";
         if (result.contains("error")) res.status = 500;
         res.set_content(result.dump(), "application/json");
     });
@@ -11119,6 +12150,7 @@ int main(int argc, char** argv) {
         if (!check_access(req, res)) return;
         WALLET_GUARD
         std::lock_guard<std::mutex> lock(g_mtx);
+        std::unique_lock<std::shared_mutex> network_lock(g_network_mtx);
         json body;
         try { body = json::parse(req.body); } catch (...) {
             res.status = 400;
@@ -11139,6 +12171,23 @@ int main(int argc, char** argv) {
             res.set_content(err_json("rpc_url required").dump(), "application/json");
             return;
         }
+        if (!body.contains("chain_id") || !body["chain_id"].is_string()
+            || (body.contains("signing_domain") && !body["signing_domain"].is_string())) {
+            res.status = 400;
+            res.set_content(err_json("chain_id required and signing_domain must be text").dump(), "application/json");
+            return;
+        }
+        const std::string new_chain = body["chain_id"].get<std::string>();
+        const std::string new_domain = body.contains("signing_domain")
+            ? body["signing_domain"].get<std::string>()
+            : octra::remembered_domain(g_wallet, new_chain);
+        try {
+            octra::validate_tx_settings({new_chain, new_domain});
+        } catch (const octra::TxInputError& error) {
+            res.status = 400;
+            res.set_content(err_json(error.what()).dump(), "application/json");
+            return;
+        }
         if (!octra::endpoint_policy::secure_rpc(new_rpc)) {
             res.status = 400;
             res.set_content(err_json("invalid rpc_url: remote RPC requires https").dump(), "application/json");
@@ -11156,15 +12205,24 @@ int main(int argc, char** argv) {
             return;
         }
         bool cache_cleared = false;
+        const auto previous = network_snapshot_write();
+        NetworkSettings saved;
         try {
-            std::string old_rpc = g_wallet.rpc_url;
             if (!new_explorer.empty()) g_wallet.explorer_url = new_explorer;
             g_wallet.bridge_signer_url = new_bridge_signer;
-            octra::save_settings(g_wallet_path, g_wallet, new_rpc, body.at("pin").get<std::string>());
-            g_rpc.set_url(g_wallet.rpc_url);
-            select_pvac_upgrade(g_wallet.rpc_url, g_wallet.addr);
+            octra::save_settings(
+                g_wallet_path,
+                g_wallet,
+                new_rpc,
+                new_chain,
+                new_domain,
+                body.at("pin").get<std::string>());
+            saved = network_snapshot_write();
+            g_rpc.set_url(saved.rpc_url);
+            select_pvac_upgrade(saved.rpc_url, g_wallet.addr);
             clear_fee_cache();
-            if (old_rpc != g_wallet.rpc_url) {
+            if (previous.rpc_url != saved.rpc_url || previous.chain_id != saved.chain_id
+                || previous.signing_domain != saved.signing_domain) {
                 close_own_history();
                 ++g_wallet_generation;
                 access.renew(req, res, g_wallet.addr, g_wallet_generation);
@@ -11173,12 +12231,13 @@ int main(int argc, char** argv) {
                 g_pvac_confirmed = false;
                 g_pvac_foreign = false;
                 clear_pvac_repair_required();
-                g_txcache.ensure_identity(TXCACHE_SCHEMA, g_wallet.rpc_url);
+                g_txcache.ensure_identity(TXCACHE_SCHEMA, saved.rpc_url, saved.chain_id);
                 history_runtime_clear_all();
                 token_history_runtime_clear_all();
                 cache_cleared = true;
-                fprintf(stderr, "txcache cleared: rpc changed %s -> %s\n",
-                        old_rpc.c_str(), g_wallet.rpc_url.c_str());
+                if (previous.rpc_url != saved.rpc_url)
+                    fprintf(stderr, "txcache cleared: rpc changed %s -> %s\n",
+                        previous.rpc_url.c_str(), saved.rpc_url.c_str());
             }
         } catch (const std::exception& e) {
             res.status = 500;
@@ -11187,7 +12246,9 @@ int main(int argc, char** argv) {
         }
         json j;
         j["ok"] = true;
-        j["rpc_url"] = g_wallet.rpc_url;
+        j["rpc_url"] = saved.rpc_url;
+        j["chain_id"] = saved.chain_id;
+        j["signing_domain"] = saved.signing_domain;
         j["explorer_url"] = g_wallet.explorer_url;
         j["bridge_signer_url"] = g_wallet.bridge_signer_url;
         j["generation"] = std::to_string(g_wallet_generation);

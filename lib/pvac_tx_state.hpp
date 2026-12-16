@@ -13,7 +13,7 @@ inline std::string pvac_submit_state(bool ok, bool replied, int code,
     bool repeated = false) {
     if (ok && reply.is_object() && reply.contains("tx_hash") && reply["tx_hash"] == hash)
         return "pending";
-    if (!ok && (http_status == 413 || unsent)) return "unaccepted";
+    if (!ok && (http_status == 413 || http_status == 403 || unsent)) return "unaccepted";
     if (!ok && replied && !repeated) {
         for (const auto refusal : {100, 101, 102, 103, 104, 105, 108, 109, 111, 113, 114,
             115, 116, 118, -32600, -32602}) if (code == refusal) return "rejected";

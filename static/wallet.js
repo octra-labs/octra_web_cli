@@ -93,6 +93,7 @@ function ideMenu(title, options) {
 
 var _walletAddr = '';
 var _historyOffset = 0;
+let _historyHeld = -1;
 let _historyShown = [];
 const privateRequests = new Map();
 let _historyDraw = 0;
@@ -128,6 +129,7 @@ var _compiledCertificate = null;
 let _compiledDeployPayload = null;
 let _compiledProgramEnvelope = null;
 let _compiledProgramMinimum = null;
+const compiledWork = new Map();
 var _fees = {};
 var _rpcHost = '';
 var _walletGeneration = '';
@@ -135,6 +137,7 @@ let _walletNetwork = '';
 var _hasMasterSeed = false;
 var _addressRuntime = {};
 let _historyEpoch = 0;
+const _historyWaits = new Map();
 var _tokenMetaInflight = {};
 var _pvacUpgradeStatus = null;
 let _pvacStatusRead = 0;
@@ -373,7 +376,7 @@ async function mergeHistoryResponse(addr, limit, offset, response) {
   if (_walletAddr !== addr || _historyEpoch !== epoch) throw new Error('wallet changed');
   if (!changed) return response;
   var nextResponse = Object.assign({}, response, { transactions: nextTxs });
-  cacheHistoryPage(addr, limit, offset, nextResponse);
+  if (historySettled(response)) cacheHistoryPage(addr, limit, offset, nextResponse);
   return nextResponse;
 }
 
@@ -398,7 +401,8 @@ async function fetchHistoryPage(limit, offset, force, source = '') {
   state.historyInflight[key] = api('GET', '/history?limit=' + limit + '&offset=' + offset)
     .then(function(response) {
       if (_walletAddr !== addr || _historyEpoch !== epoch) throw new Error('wallet changed');
-      return cacheHistoryPage(addr, limit, offset, response);
+      countHistoryWait(addr, response);
+      return historySettled(response) ? cacheHistoryPage(addr, limit, offset, response) : response;
     })
     .then(function(response) {
       return mergeHistoryResponse(addr, limit, offset, response);
@@ -408,6 +412,8 @@ async function fetchHistoryPage(limit, offset, force, source = '') {
     });
   return state.historyInflight[key];
 }
+
+const historySettled = response => !response.history_pending && !response.history_partial;
 
 const historyRows = response => {
   const rows = new Map();
@@ -429,11 +435,36 @@ const historyRows = response => {
   return [...rows.values()].sort((a, b) => Number(b.timestamp || 0) - Number(a.timestamp || 0));
 };
 
+const historyStalled = (addr, response) => Boolean(response) && response.history_status === 'unavailable'
+  && _historyWaits.has(addr);
+
+const countHistoryWait = (addr, response) => response && response.history_pending
+  ? _historyWaits.set(addr, (_historyWaits.get(addr) || 0) + 1)
+  : historyStalled(addr, response) || _historyWaits.delete(addr);
+
+const historyProgress = () => {
+  const steps = Math.max(1, Math.ceil(Number((_cachedBal || {}).nonce || 0) / 1024));
+  return Math.min(99, Math.round((_historyWaits.get(_walletAddr) || 0) * 100 / steps));
+};
+
+const retryWaiting = (response, run) => {
+  const waiting = Boolean(response) && (response.history_pending || historyStalled(_walletAddr, response));
+  if (waiting && (_historyWaits.get(_walletAddr) || 0) < 600) setTimeout(run, 2000);
+};
+
+const historyWaiting = response => Boolean(response.history_pending) || (response.history_status === 'unavailable'
+  && Number((_cachedBal || {}).nonce || 0) > 0);
+
+const historyWaitText = response => response.history_pending || historyStalled(_walletAddr, response)
+  ? 'loading history from the network... about ' + historyProgress() + '%' : 'loading history from the network...';
+
 const historyEmpty = response => response.local_error
   ? 'local history unavailable: ' + response.local_error
-  : response.history_status === 'unavailable' ? 'public history unavailable' : 'no records returned';
+  : historyWaiting(response) ? historyWaitText(response)
+    : response.history_status === 'unavailable' ? 'public history unavailable' : 'no records returned';
 
 const historyNav = response => {
+  if (response.preview) return '';
   const more = response.has_more
     ? '<button class="load-more" data-action="loadMoreHistory">load more</button>' : '';
   const source = _historySource === 'archive'
@@ -442,9 +473,23 @@ const historyNav = response => {
       ? '<button class="load-more" data-action="loadHistorySource" data-arg="archive">archive history</button>' : '';
   const notice = response.local_error
     ? '<div class="error-box">local history unavailable: ' + escapeHtml(response.local_error) + '</div>'
-    : response.history_status === 'unavailable'
-      ? '<div class="error-box">public history unavailable; showing local records</div>' : '';
+    : historyWaiting(response)
+      ? '<div class="loading">' + historyWaitText(response) + (response.history_status === 'saved'
+        ? ', showing saved history' : ', showing local records') + '</div>'
+      : response.history_status === 'unavailable'
+        ? '<div class="error-box">public history unavailable, showing local records</div>' : '';
   return notice + more + source;
+};
+
+const savedHistoryPage = async (limit, offset) => {
+  const addr = _walletAddr;
+  const epoch = _historyEpoch;
+  if (!addr || _walletSwitching) return null;
+  const response = await api('GET', '/history?limit=' + limit + '&offset=' + offset + '&source=saved')
+    .catch(() => null);
+  if (!response || _walletAddr !== addr || _historyEpoch !== epoch) return null;
+  return response.history_status === 'saved' && historyRows(response).length
+    ? { response: { ...response, preview: true }, ts: 0 } : null;
 };
 
 async function loadHistorySource(source) {
@@ -1151,6 +1196,9 @@ async function ideImportFiles(fileList) {
   await ideOpenProject(proj);
 }
 
+const ideSources = () => Object.keys(_ideFiles).filter(path => path.endsWith('.aml'))
+  .map(path => ({ path: path, source: _ideFiles[path] }));
+
 async function doCompileProject() {
   if (!_ideProject) { doCompile(); return; }
   ideSaveCurrentFile();
@@ -1162,14 +1210,12 @@ async function doCompileProject() {
   _compiledDeployPayload = null;
   _compiledProgramEnvelope = null;
   _compiledProgramMinimum = null;
+  $('ct-bytecode').value = '';
   renderVerificationReport(null);
   var abiDiv = $('ct-abi-display');
   if (abiDiv) abiDiv.style.display = 'none';
 
-  var files = [];
-  for (var path in _ideFiles) {
-    files.push({ path: path, source: _ideFiles[path] });
-  }
+  const files = ideSources();
   if (files.length === 0) {
     showResult('ct-compile-result', false, 'no files in project');
     return;
@@ -1181,9 +1227,10 @@ async function doCompileProject() {
     _compiledDeployPayload = res.deploy_payload || null;
     _compiledProgramEnvelope = res.program_envelope || null;
     _compiledProgramMinimum = res.program_min_ou || null;
+    compiledWork.set('cap', Object.freeze({payload: _compiledDeployPayload, value: res.program_work_cap || null}));
     applyProgramDeployFee(_compiledDeployPayload, _compiledProgramMinimum);
     const ver = res.version ? ('AppliedML ' + escapeHtml(res.version) + ' - ') : '';
-    const detail = res.verification ? ' | ' + verificationLabel(res.verification) : '';
+    const detail = res.verification && res.verification_matched === true ? ' | ' + verificationLabel(res.verification) : '';
     const msg = ver + 'compiled: ' + escapeHtml(String(res.instructions)) + ' instructions, ' + escapeHtml(String(res.size)) + ' bytes (' + files.length + ' files)' + detail;
     showResult('ct-compile-result', true, msg);
     if (res.abi) {
@@ -1197,12 +1244,12 @@ async function doCompileProject() {
       var disEl = $('ct-disasm-code');
       if (disEl) disEl.innerHTML = highlightDisasm(res.disasm);
     }
+    _compiledCertificate = res.certificate || null;
     if (res.verification) {
       _compiledVerification = res.verification;
-      _compiledCertificate = res.certificate || null;
-      renderVerificationReport(res.verification, _compiledCertificate);
-      showResult('ct-compile-result', verificationLevel(res.verification) !== 'error', msg + (verificationLevel(res.verification) === 'error' ? ' (deploy not blocked yet)' : ''));
-      logVerificationTrace(res.verification);
+      renderVerificationReport(res.verification, _compiledCertificate, res.verification_matched);
+      showCompileResult(msg, res.verification, res.verification_matched === true);
+      logVerificationTrace(res.verification, res.verification_matched);
     }
     showBottomPanels();
     consoleLog('info', msg);
@@ -1225,12 +1272,7 @@ async function doVerifyProject() {
   var mainSource = _ideFiles['main.aml'] || '';
   if (!mainSource.trim()) { showResult('ct-verify-result', false, 'main.aml is empty'); return; }
 
-  var depFiles = [];
-  for (var path in _ideFiles) {
-    if (path !== 'main.aml') {
-      depFiles.push({ path: path, source: _ideFiles[path] });
-    }
-  }
+  const depFiles = ideSources().filter(file => file.path !== 'main.aml');
 
   try {
     var payload = { address: addr, source: mainSource };
@@ -1244,12 +1286,15 @@ async function doVerifyProject() {
   }
 }
 
+const DEVNET_CHAIN_ID = 'octra-devnet-9871-cluster';
 const NETWORKS = {
-  mainnet: { rpc: 'https://octra.network/rpc', explorer: 'https://octrascan.io' },
-  devnet: { rpc: 'https://devnet.octrascan.io/rpc', explorer: 'https://devnet.octrascan.io' }
+  mainnet: { rpc: 'https://octra.network/rpc', chainId: 'octra-mainnet', signingDomain: 'octra-mainnet', explorer: 'https://octrascan.io' },
+  devnet: { rpc: 'https://devnet.octrascan.io/rpc', chainId: DEVNET_CHAIN_ID, signingDomain: DEVNET_CHAIN_ID, explorer: 'https://devnet.octrascan.io' }
 };
+const walletChain = new Map([['id', '']]);
 
-function updateNetworkPicker(rpc) {
+function updateNetworkPicker(rpc, chain) {
+  walletChain.set('id', chain);
   var selected = Object.keys(NETWORKS).find(function(key) {
     return rpc.replace(/\/+$/, '') === NETWORKS[key].rpc;
   });
@@ -1282,8 +1327,9 @@ async function switchNetwork(key) {
   picker.inert = true;
   try {
     var wallet = await api('GET', '/wallet');
-    updateNetworkPicker(wallet.rpc_url);
-    if (wallet.rpc_url.replace(/\/+$/, '') === target.rpc) return;
+    updateNetworkPicker(wallet.rpc_url, wallet.chain_id || '');
+    if (wallet.rpc_url.replace(/\/+$/, '') === target.rpc && wallet.chain_id === target.chainId
+      && (target.signingDomain === undefined || wallet.signing_domain === target.signingDomain)) return;
     if (walletOperationInProgress())
       throw new Error('wait for the current wallet operation to finish');
     var pin = await modalPrompt('switch to ' + key,
@@ -1298,6 +1344,8 @@ async function switchNetwork(key) {
     switching = true;
     await api('POST', '/settings', {
       rpc_url: target.rpc,
+      chain_id: target.chainId,
+      ...(target.signingDomain === undefined ? {} : { signing_domain: target.signingDomain }),
       explorer_url: target.explorer,
       bridge_signer_url: wallet.bridge_signer_url || '',
       expected_wallet: wallet.address,
@@ -1400,14 +1448,17 @@ function applyBalanceData(bal) {
   var pub = accountUnknown ? '' : (next.public_balance || '0');
   var encUnknown = !!next.encrypted_balance_unknown;
   _encPresent = next.encrypted_cipher_present === true;
-  _encKnown = next.encrypted_balance_known !== false && !encUnknown;
-  var enc = _encKnown ? (next.encrypted_balance || '0') : '';
+  _encKnown = next.encrypted_balance_known !== false && !encUnknown &&
+    typeof next.encrypted_balance === 'string' && /^[0-9]+$/.test(next.encrypted_balance);
+  const enc = _encKnown ? next.encrypted_balance : '';
   _encryptedBalanceRaw = _encKnown ? (parseInt(enc) || 0) : 0;
   if ($('btn-key-switch')) {
     refreshPvacUpgradeStatus();
   }
   const encState = next.encrypted_balance_state;
+  const ownerText = privateAmountText(next.owner_display_raw);
   const encText = _encKnown ? fmtOct(enc)
+    : ownerText !== null ? ownerText + ' (read only)'
     : encState === 'unavailable' ? 'private balance temporarily unavailable'
     : !_encPresent ? '-' : encState === 'legacy_upgrade_required'
     ? 'legacy encrypted balance' : 'private balance unreadable';
@@ -1416,8 +1467,10 @@ function applyBalanceData(bal) {
   if ($('st-account-status')) $('st-account-status').textContent = accountUnknown
     ? 'account not yet on this network' : '';
   if ($('st-balance')) $('st-balance').textContent = pubText;
+  showBalanceUsd();
   if ($('st-enc-balance')) $('st-enc-balance').textContent = encText;
-  if ($('st-enc-balance')) $('st-enc-balance').title = next.encrypted_balance_error || '';
+  if ($('st-enc-balance')) $('st-enc-balance').title = ownerText !== null
+    ? 'Decoded locally. Migration is checked separately.' : next.encrypted_balance_error || '';
   if ($('ct-struct-link')) $('ct-struct-link').hidden = !_encPresent;
   if ($('st-nonce')) $('st-nonce').textContent = nonceText;
   if ($('send-bal')) $('send-bal').textContent = pubText;
@@ -1427,6 +1480,40 @@ function applyBalanceData(bal) {
   if ($('ct-bal')) $('ct-bal').textContent = pubText;
   return next;
 }
+
+let _octUsd = null;
+let _priceAt = 0;
+let _priceRead = 0;
+
+const usdText = value => value >= 1
+  ? value.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+  : value >= 0.0001 ? String(Number(value.toPrecision(3))) : value > 0 ? '<0.0001' : '0.00';
+
+const balanceUsd = (raw, usd) => typeof usd === 'number' && usd > 0 && /^[0-9]+$/.test(String(raw || ''))
+  ? '$' + usdText(Number(raw) / 1000000 * usd) : '';
+
+const showBalanceUsd = () => {
+  const bal = _cachedBal;
+  if ($('st-balance-usd')) $('st-balance-usd').textContent = bal && !bal.account_unknown
+    ? balanceUsd(bal.public_balance || '0', _octUsd) : '';
+};
+
+const forgetPrice = () => {
+  _octUsd = null;
+  _priceAt = 0;
+  _priceRead += 1;
+  showBalanceUsd();
+};
+
+const loadPrice = async () => {
+  if (Date.now() - _priceAt < 60000) return;
+  _priceAt = Date.now();
+  const read = ++_priceRead;
+  const reply = await api('GET', '/price').catch(() => ({}));
+  if (read !== _priceRead) return;
+  _octUsd = typeof reply.usd === 'number' && reply.usd > 0 ? reply.usd : null;
+  showBalanceUsd();
+};
 
 function resetDashboardView() {
   _balanceShownFor = '';
@@ -1439,6 +1526,7 @@ function resetDashboardView() {
   renderEncryptRoom(null);
   if ($('st-account-status')) $('st-account-status').textContent = '';
   if ($('st-balance')) $('st-balance').textContent = '-';
+  forgetPrice();
   if ($('st-enc-balance')) $('st-enc-balance').textContent = '-';
   if ($('ct-struct-link')) $('ct-struct-link').hidden = true;
   if ($('st-nonce')) $('st-nonce').textContent = '-';
@@ -1495,7 +1583,7 @@ async function fetchBalance(force) {
       if (!_walletSwitching && addr === _walletAddr) {
         markBalanceFailure();
         if (_balanceShownFor !== balanceIdentity()) resetDashboardView();
-        else if ($('st-account-status')) $('st-account-status').textContent = 'refresh delayed; last values shown';
+        else if ($('st-account-status')) $('st-account-status').textContent = 'refresh delayed, last values shown';
       }
       return null;
     })
@@ -1512,15 +1600,15 @@ const walletApproval = async () => {
   const session = await api('GET', '/wallet/session');
   if (!address || address !== _walletAddr || !/^[0-9]+$/.test(String(session.generation))
       || generation !== String(_walletGeneration))
-    throw new Error('wallet session changed; approve again');
+    throw new Error('wallet session changed, approve again');
   if (!_networkReloadPending && session.address === address && String(session.generation) !== generation) {
     const network = _walletNetwork;
     await loadWalletInfo();
-    if (_walletAddr === address && _walletNetwork === network) throw new Error('wallet session changed; approve again');
+    if (_walletAddr === address && _walletNetwork === network) throw new Error('wallet session changed, approve again');
   }
   if (_networkReloadPending || session.address !== address || String(session.generation) !== generation) {
     _networkReloadPending = true;
-    throw new Error('wallet session changed; page reloads');
+    throw new Error('wallet session changed, page reloads');
   }
   return Object.freeze({address, generation,
     local_decrypt_without_pin: session.local_decrypt_without_pin === true});
@@ -1542,7 +1630,7 @@ async function api(method, path, body, session) {
     timeoutId = setTimeout(function() { controller.abort(); }, timeoutMs);
   }
 
-  if (body !== undefined) {
+  if (body !== undefined && body !== null && method !== 'GET' && method !== 'HEAD') {
     opts.headers['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
   }
@@ -1555,6 +1643,7 @@ async function api(method, path, body, session) {
     if ((j && j.error) || !res.ok) {
       const error = new Error(String(j.error || j.message || 'request failed'));
       error.status = res.status;
+      if (j.call_estimate) error.callEstimate = j.call_estimate;
       if ((res.status === 403 || res.status === 429) && Number.isInteger(j.retry_after)
           && j.retry_after > 0 && j.retry_after <= 900) error.retryAfter = j.retry_after;
       throw error;
@@ -1563,7 +1652,7 @@ async function api(method, path, body, session) {
   } catch (e) {
     if (e && e.name === 'AbortError') {
       throw new Error(method === 'GET' ? 'request timed out' :
-        'request timed out; outcome unknown; check history before retrying');
+        'request timed out, outcome unknown, check history before retrying');
     }
     throw e;
   } finally {
@@ -1625,7 +1714,7 @@ const feeChoice = (id, kind) => {
 const feeTerms = (fee, amount = '0', kind = 'key_switch', count = 1) => {
   const total = (BigInt(AmountUnits.parse(amount, 6)) + BigInt(fee) * BigInt(count)).toString();
   const reference = {key_switch: '5000', encrypt: '5000', decrypt: '5000',
-    stealth: '5000', claim: '3000', call: '1000', deploy: '200000', standard: '30000'};
+    stealth: '5000', claim: '3000', call: '1000', deploy: '200000', program_deploy: '200000', standard: '30000'};
   const minimum = reference[kind] || '1000';
   const ceiling = ['key_switch', 'encrypt', 'decrypt', 'stealth'].includes(kind)
     ? BigInt(minimum) + 50000n : 5n * BigInt(minimum);
@@ -1636,13 +1725,64 @@ const feeTerms = (fee, amount = '0', kind = 'key_switch', count = 1) => {
     + AmountUnits.format(total, 6) + warning;
 };
 
+const callWorkTerms = (info, address, fee) => {
+  if (!info || info.address !== address) throw new Error('Program work response is for another address');
+  if (info.call_quote === null || info.ou_cost === null)
+    throw new Error('Program price is unknown. Refresh before approving.');
+  if (!Object.hasOwn(info, 'image_work') && !Object.hasOwn(info, 'vm_floor'))
+    return '\nThis node does not report Program image work. The fee quote does not guarantee execution.';
+  if (typeof info.image_work !== 'string' || !/^(0|[1-9][0-9]*)$/.test(info.image_work)
+      || typeof info.vm_floor !== 'string' || !/^[1-9][0-9]*$/.test(info.vm_floor))
+    throw new Error('Invalid Program work response');
+  if (typeof fee !== 'string' || !/^[1-9][0-9]*$/.test(fee))
+    throw new Error('Invalid Program fee');
+  const work = BigInt(info.image_work);
+  const floor = BigInt(info.vm_floor);
+  const offered = BigInt(fee);
+  const quote = info.call_quote;
+  const priced = quote?.charge === 'signed' && quote.lane === 'program';
+  if (priced && (!Number.isSafeInteger(info.parent_epoch) || info.parent_epoch < 0
+      || !/^[0-9a-f]{64}$/.test(info.parent_root)
+      || (info.ledger_root !== undefined && (typeof info.ledger_root !== 'string'
+        || !/^[0-9a-f]{128}$/.test(info.ledger_root)))
+      || quote.parent_epoch !== info.parent_epoch || quote.parent_root !== info.parent_root))
+    throw new Error('Program work and fee are from different blocks. Refresh before approving.');
+  if (priced && (typeof quote.minimum !== 'string' || !/^[1-9][0-9]*$/.test(quote.minimum)
+      || offered < BigInt(quote.minimum)))
+    throw new Error('Fee is below the current Program minimum or the quote is invalid.');
+  const field = name => {
+    if (info[name] !== undefined && quote?.[name] !== undefined && info[name] !== quote[name])
+      throw new Error('Program work and fee report different ' + name + '. Refresh before approving.');
+    return info[name] !== undefined ? info[name] : quote?.[name];
+  };
+  const positive = (value, name) => {
+    if (typeof value !== 'string' || !/^[1-9][0-9]*$/.test(value))
+      throw new Error('Program ' + name + ' is invalid or unavailable. Refresh before approving.');
+    return BigInt(value);
+  };
+  const rateRaw = field('work_per_raw');
+  const capRaw = field('work_cap');
+  if (capRaw !== undefined && work >= positive(capRaw, 'work cap'))
+    throw new Error('Program image leaves no work for its method in the Program lane.');
+  if (priced && rateRaw === undefined && (work >= floor || offered > BigInt(quote.minimum)))
+    throw new Error('This node is too old to price Program work. No fee above the minimum is suggested.');
+  if (priced && capRaw === undefined)
+    throw new Error('Program work cap is invalid or unavailable. Refresh before approving.');
+  const rate = rateRaw === undefined ? 1n : positive(rateRaw, 'work rate');
+  const need = (work + rate) / rate;
+  if (work >= floor && offered < need)
+    throw new Error('Reading and checking this Program costs ' + work + ' work units before running its method. '
+      + 'At least ' + need + ' OU is needed to leave room for execution. No transaction was sent.');
+  return '\nProgram image work: ' + work + ' units before method execution. This is not a total fee estimate.';
+};
+
 function applyFeeDefaults() {
   var map = {
     'send-fee': 'standard',
     'enc-fee': 'encrypt',
     'dec-fee': 'decrypt',
     'stealth-fee': 'stealth',
-    'ct-deploy-fee': 'deploy',
+    'ct-deploy-fee': 'program_deploy',
     'ct-call-fee': 'call',
     'tok-fee': 'call'
   };
@@ -1665,8 +1805,8 @@ function applyFeeDefaults() {
   var btnDeploy = $('btn-deploy');
   if (_compiledDeployPayload) {
     applyProgramDeployFee(_compiledDeployPayload, _compiledProgramMinimum);
-  } else if (btnDeploy && _fees.deploy) {
-    var cost = _fees.deploy.base_fee || _fees.deploy.recommended;
+  } else if (btnDeploy && _fees.program_deploy) {
+    const cost = _fees.program_deploy.base_fee || _fees.program_deploy.recommended;
     btnDeploy.textContent = 'deploy (' + ouToOct(cost) + ' oct)';
   }
 }
@@ -1684,16 +1824,25 @@ function feeError(resultId, inputId, opType) {
 const programDeployMinimum = payload =>
   200000 + Math.ceil(payload.length / 1024) * 1000;
 
+const clearCompiledProgram = () => {
+  _compiledDeployPayload = null;
+  _compiledProgramEnvelope = null;
+  _compiledProgramMinimum = null;
+  $('ct-bytecode').value = '';
+};
+
 const applyProgramDeployFee = (payload, required) => {
   if (!payload) return;
   const input = $('ct-deploy-fee');
   if (!input) return;
   const minimum = String(required || programDeployMinimum(payload));
-  input.value = minimum;
-  input.setAttribute('data-prev-default', minimum);
-  input.placeholder = 'min: ' + minimum;
+  if (!input.value || input.value === input.getAttribute('data-prev-default')) {
+    input.value = minimum;
+    input.setAttribute('data-prev-default', minimum);
+  }
+  input.placeholder = required ? 'min: ' + minimum : 'size floor: ' + minimum + ', price unknown, retry';
   const button = $('btn-deploy');
-  if (button) button.textContent = 'deploy (' + ouToOct(minimum) + ' oct)';
+  if (button) button.textContent = required ? 'deploy (min: ' + ouToOct(minimum) + ' oct)' : 'deploy (price unknown, retry)';
 };
 
 function switchView(name) {
@@ -1796,7 +1945,7 @@ function txLinkExt(hash) {
   if (!hash) return '';
   if (!/^[a-f0-9]{64}$/.test(hash)) return '<span class="mono gray">' + escapeHtml(hash) + '</span>';
   var url = _explorerUrl + '/tx.html?hash=' + hash;
-  return '<a class="mono" href="' + url + '" target="_blank" title="' + hash + '">' + short(hash) + '</a>';
+  return '<a class="mono" href="' + url + '" target="_blank" rel="noopener noreferrer" title="' + hash + '">' + short(hash) + '</a>';
 }
 
 function addrLink(addr) {
@@ -2037,6 +2186,8 @@ async function showTx(hash) {
     var explorerLink = _explorerUrl + '/tx.html?hash=' + encodeURIComponent(fullHash);
     h += '<tr><td>hash</td><td class="mono">' + escapeHtml(fullHash) + ' <a href="' + escapeHtml(explorerLink) + '" target="_blank" style="font-size:10px;color:#8C9DB6;margin-left:4px">explorer</a></td></tr>';
     h += '<tr><td>status</td><td>' + txStatusTag(st) + '</td></tr>';
+    if (st === 'pending' && res.stage_status)
+      h += '<tr><td>queue</td><td>' + escapeHtml(String(res.stage_status)) + '</td></tr>';
     if (res.reject_reason) h += '<tr><td>reason</td><td class="result-error">' + escapeHtml(res.reject_reason) + '</td></tr>';
     if (res.submit_error) h += '<tr><td>submission</td><td class="result-error">' + escapeHtml(res.submit_error) + '</td></tr>';
       h += '<tr><td>from</td><td>' + addrLink(res.from || '') + '</td></tr>';
@@ -2049,7 +2200,12 @@ async function showTx(hash) {
       if (res.epoch) h += '<tr><td>epoch</td><td>' + escapeHtml(String(res.epoch)) + '</td></tr>';
       if (res.block_height) h += '<tr><td>block</td><td>' + escapeHtml(String(res.block_height)) + '</td></tr>';
     h += '<tr><td>nonce</td><td>' + escapeHtml(String(res.nonce ?? '')) + '</td></tr>';
-    if (res.ou) h += '<tr><td>ou (fee)</td><td class="mono">' + fmtOct(res.ou) + '</td></tr>';
+    if (typeof res.max_fee === 'string' && typeof res.vm_budget === 'string') {
+      h += '<tr><td>maximum fee (raw)</td><td class="mono">' + escapeHtml(res.max_fee) + '</td></tr>';
+      h += '<tr><td>work budget</td><td class="mono">' + escapeHtml(res.vm_budget) + '</td></tr>';
+      if ((st === 'confirmed' || st === 'rejected') && typeof res.fee_charged_raw === 'string')
+        h += '<tr><td>fee charged (raw)</td><td class="mono">' + escapeHtml(res.fee_charged_raw) + '</td></tr>';
+    } else if (res.ou) h += '<tr><td>ou (fee)</td><td class="mono">' + fmtOct(res.ou) + '</td></tr>';
     h += '<tr><td>time</td><td>' + fmtDate(res.timestamp) + '</td></tr>';
 
     if (res.signature) h += '<tr><td>signature</td><td class="mono">' + escapeHtml(res.signature) + '</td></tr>';
@@ -2168,10 +2324,15 @@ async function loadDashboard() {
   const current = () => _historyEpoch === epoch && _dashDraw === draw;
   fetchBalance(false);
   fetchStaging();
+  loadPrice();
   var rendered = false;
   try {
     var lim = dashTxLimit();
     var cached = peekHistoryPage(_walletAddr, lim, 0);
+    if (!cached) {
+      cached = await savedHistoryPage(lim, 0);
+      if (!current()) return;
+    }
     var cachedEmpty = false;
     if (cached) {
       rendered = true;
@@ -2191,6 +2352,7 @@ async function loadDashboard() {
     }
     var hist = await fetchHistoryPage(lim, 0, cachedEmpty);
     if (!current()) return;
+    retryWaiting(hist, () => { if (current()) loadDashboard(); });
     var txs = historyRows(hist);
     if (txs.length === 0) {
       $('dash-tx-count').textContent = '0';
@@ -2288,6 +2450,8 @@ async function fetchStaging() {
   return entry.request;
 }
 
+const pvacUpgradeMode = st => ['cipher_proof', 'keyed_migration', 'legacy_public_migration', 'legacy_commitment_migration'].includes(st.mode);
+
 async function refreshPvacUpgradeStatus() {
   if (_walletSwitching) return _pvacUpgradeStatus;
   const epoch = _historyEpoch;
@@ -2326,13 +2490,12 @@ async function readPvacUpgradeStatus(epoch) {
     }
     btn.disabled = false;
     const resetMode = st.mode === 'legacy_zero_reset';
-    const upgradeMode = st.mode === 'cipher_proof' || st.mode === 'key_bound_migration' || st.mode === 'legacy_public_migration' || st.mode === 'legacy_commitment_migration';
     const repairMode = st.repair_required === true;
     const compactMode = st.compact_refresh === true;
     if (st.can_submit) {
-      btn.textContent = st.retry_nonce ? '(retry)' : resetMode ? '(reset)' : repairMode ? '(repair)' : compactMode ? '(refresh)' : upgradeMode ? '(upgrade)' : '(switch key)';
+      btn.textContent = st.retry_nonce ? '(retry)' : st.mode === 'wallet_entry' ? '(register key)' : resetMode ? '(reset)' : repairMode ? '(repair)' : compactMode ? '(refresh)' : pvacUpgradeMode(st) ? '(upgrade)' : '(switch key)';
       btn.title = compactMode && st.encrypt_refresh_required === false
-        ? 'refresh required for decrypt / stealth; encryption is still available'
+        ? 'refresh required for decrypt / stealth, encryption is still available'
         : st.retry_nonce ? 'retry migration at the same nonce' : '';
       btn.style.display = '';
     } else if (st.mode === 'legacy_blocked' || st.mode === 'key_mismatch' || st.mode === 'blocked' || st.mode === 'fee_blocked') {
@@ -2354,6 +2517,12 @@ async function readPvacUpgradeStatus(epoch) {
   }
 }
 
+const privateAmountText = raw => {
+  if (typeof raw !== 'string') return null;
+  const value = AmountUnits.format(raw, 6);
+  return value === 'unavailable' ? null : addCommas(value) + ' oct';
+};
+
 async function doKeySwitch() {
   if (_pvacUpgradeInFlight) return;
   hideAllModalPanels();
@@ -2373,10 +2542,11 @@ async function doKeySwitch() {
     return;
   }
   const resetMode = st.mode === 'legacy_zero_reset' || st.retry_mode === 'legacy_zero_reset';
-  const upgradeMode = st.mode === 'cipher_proof' || st.mode === 'key_bound_migration' || st.mode === 'legacy_public_migration' || st.mode === 'legacy_commitment_migration';
+  const upgradeMode = pvacUpgradeMode(st);
+  const entryMode = st.mode === 'wallet_entry' || st.retry_mode === 'wallet_entry';
   const repairMode = st.repair_required === true;
   const compactMode = st.compact_refresh === true;
-  const title = resetMode ? 'encrypted balance reset' : (repairMode ? 'encrypted balance repair' : (compactMode ? 'encrypted balance refresh' : (upgradeMode ? 'encrypted balance upgrade' : 'encryption key switch')));
+  const title = entryMode ? 'first encryption key' : resetMode ? 'encrypted balance reset' : (repairMode ? 'encrypted balance repair' : (compactMode ? 'encrypted balance refresh' : (upgradeMode ? 'encrypted balance upgrade' : 'encryption key switch')));
   const detailRow = (label, value, mono) => {
     const safeValue = escapeHtml(value);
     const renderedValue = mono ? '<span class="mono">' + safeValue + '</span>' : safeValue;
@@ -2401,15 +2571,21 @@ async function doKeySwitch() {
     return;
   }
   h += detailRow('status', networkText(st.reason || st.mode || ''), false);
+  if (upgradeMode && st.can_submit) {
+    h += '<div class="modal-detail-note">Switch your encryption key to keep using private operations. Your wallet address stays the same.</div>';
+  }
   if (st.retry_nonce) {
     h += detailRow('retry nonce', String(st.retry_nonce), true);
     h += detailRow('previous transaction', String(st.tx_hash || ''), true);
     h += '<div class="modal-detail-note">Only one attempt at this nonce can execute. The previous attempt may still confirm. A staged attempt may require a higher approved fee.</div>';
   }
-  const balanceText = st.encrypted_balance_known
-    ? fmtOct(st.encrypted_balance_raw || '0')
-    : (st.mode === 'unavailable' || st.retry_mode === 'unavailable' ? 'private balance temporarily unavailable'
-      : st.cipher_present ? 'encrypted balance unreadable' : '0 oct');
+  const confirmed = st.encrypted_balance_known === true ? privateAmountText(st.encrypted_balance_raw) : null;
+  const displayed = privateAmountText(st.owner_display_raw);
+  const balanceText = confirmed !== null ? confirmed
+    : displayed !== null ? displayed + ' (read only)'
+    : st.mode === 'unavailable' || st.retry_mode === 'unavailable' ? 'private balance temporarily unavailable'
+    : (entryMode || st.mode === 'empty_key_switch') && st.cipher_present === false ? '0 oct'
+    : st.cipher_present === true ? 'encrypted balance unreadable' : 'private balance temporarily unavailable';
   h += detailRow('encrypted balance', balanceText, true);
   if (st.required_public_fee_raw) {
     h += detailRow('required public fee', fmtOct(st.required_public_fee_raw), true);
@@ -2440,7 +2616,8 @@ async function doKeySwitch() {
   }
   h += '</div>';
   h += '<div class="action-row">';
-  if (st.can_submit) h += '<button class="action-btn" id="ks-confirm">' + (resetMode ? 'reset to zero' : (repairMode ? 'repair' : (compactMode ? 'refresh' : (upgradeMode ? 'upgrade' : 'switch')))) + '</button>';
+  const action = entryMode ? 'register key' : resetMode ? 'reset to zero' : repairMode ? 'repair' : compactMode ? 'refresh' : upgradeMode ? 'upgrade' : 'switch';
+  if (st.can_submit) h += '<button class="action-btn" id="ks-confirm">' + action + '</button>';
   else h += '<button class="action-btn action-btn-muted" disabled>not available</button>';
   h += '<button class="action-btn" style="background:#8C9DB6" id="ks-cancel">cancel</button>';
   h += '</div>';
@@ -2472,10 +2649,10 @@ async function doKeySwitch() {
       $('modal-overlay').style.display = 'flex';
       return;
     }
-    const promptTitle = resetMode ? 'confirm encrypted balance reset' : (repairMode ? 'confirm encryption repair' : (compactMode ? 'confirm encrypted balance refresh' : 'confirm encryption upgrade'));
-    const promptText = resetMode ? 'enter PIN to authorize the zero reset' : (repairMode ? 'enter PIN to repair the encrypted balance' : (compactMode ? 'enter PIN to refresh the encrypted balance' : 'enter PIN to authorize the upgrade'));
-    const promptButton = resetMode ? 'reset to zero' : (repairMode ? 'repair' : (compactMode ? 'refresh' : (upgradeMode ? 'upgrade' : 'switch')));
-    const pin = await modalPrompt(promptTitle, promptText + feeTerms(upgradeFee), { pin: true, btnText: promptButton });
+    const register = st.mode === 'wallet_entry' || st.retry_mode === 'wallet_entry';
+    const promptTitle = register ? 'confirm first encryption key' : resetMode ? 'confirm encrypted balance reset' : (repairMode ? 'confirm encryption repair' : (compactMode ? 'confirm encrypted balance refresh' : 'confirm encryption upgrade'));
+    const promptText = register ? 'enter PIN to register your first encryption key' : resetMode ? 'enter PIN to authorize the zero reset' : (repairMode ? 'enter PIN to repair the encrypted balance' : (compactMode ? 'enter PIN to refresh the encrypted balance' : 'enter PIN to authorize the upgrade'));
+    const pin = await modalPrompt(promptTitle, promptText + feeTerms(upgradeFee), { pin: true, btnText: action });
     if (!pin) return;
     _pvacUpgradeInFlight = true;
     let currentUpgradeStage = 'checking_fee';
@@ -2513,13 +2690,15 @@ async function doKeySwitch() {
       const closed = finished || terminal;
       if (closed || failed) upgradeClosed = true;
       const displayStage = failed ? currentUpgradeStage : safeStage;
-      const activeIndexRaw = upgradeStageIndex(displayStage);
+      const sentStage = !failed && txHash && displayStage === 'submitted' ? 'confirmed' : displayStage;
+      const activeIndexRaw = upgradeStageIndex(sentStage);
       const activeIndex = activeIndexRaw >= 0 ? activeIndexRaw : 1;
       const activeLabel = upgradeSteps[activeIndex] ? upgradeSteps[activeIndex].label : '';
       const detailText = networkText(detail);
       const detailLower = detailText.toLowerCase();
       const detailRedundant = detailLower === activeLabel.toLowerCase() ||
-        (displayStage === 'submitted' && detailLower.indexOf('transaction submitted') === 0);
+        (displayStage === 'submitted' && detailLower.indexOf('transaction submitted') === 0) ||
+        (terminal && detailLower.indexOf('transaction confirmed') === 0);
       $('modal-sub').textContent = 'encryption upgrade in progress';
       $('modal-overlay').style.display = 'flex';
       let out = '<div class="modal-detail' + (failed ? ' result-error' : '') + '">';
@@ -2534,13 +2713,13 @@ async function doKeySwitch() {
         } else if (idx === activeIndex) {
           state = 'active';
         }
-        out += renderLogRow(state === 'pending' ? 'wait' : state, escapeHtml(step.label));
-        if (txHash && step.key === 'submitted') out += renderLogRow('done', 'tx <span class="upgrade-tx">' + escapeHtml(txHash) + '</span>');
+        const sent = txHash && step.key === 'submitted' ? ' | tx <span class="upgrade-tx">' + txLinkExt(txHash) + '</span>' : '';
+        out += renderLogRow(state === 'pending' ? 'wait' : state, escapeHtml(step.label) + sent);
       });
       out += '</div>';
       if (detailText && !detailRedundant) {
-        const retryAsked = /; retry$/.test(detailText);
-        const shown = retryAsked ? detailText.slice(0, -'; retry'.length) : detailText;
+        const retryAsked = /[;,] retry$/.test(detailText);
+        const shown = retryAsked ? detailText.slice(0, -', retry'.length) : detailText;
         const retryMark = retryAsked ? ' - ' + (failed ? '<a href="#" id="ks-retry">retry</a>' : 'retry') : '';
         out += '<div class="note-box' + (failed ? ' note-error' : '') + '"><b>detail:</b> ' + escapeHtml(shown) + retryMark + '</div>';
       }
@@ -2548,9 +2727,6 @@ async function doKeySwitch() {
         out += '<div class="upgrade-wait">building proof (keep wallet open)</div>';
       }
       out += '</div>';
-      if (closed && txHash) {
-        out += '<div style="margin:12px 0;font-size:13px">tx: ' + txLinkExt(txHash) + '</div>';
-      }
       if (failed || closed) {
         out += '<div class="action-row"><button class="action-btn" id="ks-close">close</button></div>';
       }
@@ -2594,9 +2770,9 @@ async function doKeySwitch() {
           const st = tx.status || '';
           if (st === 'confirmed') return { ok: true, terminal: true, detail: 'confirmed' };
           if (st === 'dropped') return {ok: false, terminal: false,
-            detail: 'transaction dropped locally; check upgrade status for a same-nonce retry'};
+            detail: 'transaction dropped locally, check upgrade status for a same-nonce retry'};
           if (st === 'replaced') return {ok: false, terminal: false,
-            detail: 'account nonce used; check upgrade status for the actual key and balance'};
+            detail: 'account nonce used, check upgrade status for the actual key and balance'};
           if (st === 'rejected') {
             const reason = tx.reject_reason || tx.reject_type || tx.error || 'rejected';
             return { ok: false, terminal: true, detail: String(reason) };
@@ -2616,7 +2792,7 @@ async function doKeySwitch() {
       const txHash = res.hash || res.tx_hash || '';
       invalidateCurrentAddressState();
       _pvacUpgradeStatus = null;
-      renderUpgradeLog('submitted', res.reused ? 'existing migration restored; no new transaction submitted'
+      renderUpgradeLog('submitted', res.reused ? 'existing migration restored, no new transaction submitted'
         : res.warning || 'transaction submitted (waiting for final status)', txHash, false, false);
       const finalStatus = await waitUpgradeTx(txHash);
       if (!finalStatus.ok) {
@@ -2627,7 +2803,7 @@ async function doKeySwitch() {
               detail: finalStatus.detail,
               pin: pin
             }, session);
-          } catch(e) { finalStatus.detail += '; status update refused: ' + e.message; }
+          } catch(e) { finalStatus.detail += ', status update refused: ' + e.message; }
         }
         renderUpgradeLog(
           'submitted',
@@ -2711,7 +2887,7 @@ async function waitPrivateTx(txHash, logFn, migration = false) {
       var tx = await api('GET', '/tx?hash=' + encodeURIComponent(txHash));
       var st = tx.status || '';
       if (migration && st === 'dropped') return {ok: false, terminal: false,
-        detail: 'transaction dropped locally; check upgrade status for a same-nonce retry'};
+        detail: 'transaction dropped locally, check upgrade status for a same-nonce retry'};
       if (st === 'confirmed' || (!migration && st === 'accepted')) return { ok: true, terminal: true, detail: 'confirmed' };
       if (['rejected', 'dropped', 'unaccepted', 'replaced', 'discarded'].includes(st)) {
         var reason = tx.submit_error || tx.reject_reason || tx.reject_type || tx.error || st;
@@ -2730,7 +2906,7 @@ const statusNeedsPrivateSpendRefresh = st => {
   if (st.compact_refresh === true || st.repair_required === true) return true;
   const baseLayers = Number(st.base_layers || 0);
   const maxLayers = Number(st.private_spend_max_base_layers || 0);
-  return st.mode === 'key_bound_migration'
+  return st.mode === 'keyed_migration'
     && maxLayers > 0
     && baseLayers >= maxLayers;
 };
@@ -2771,7 +2947,7 @@ const runPrivateRefresh = async (st, pin, logFn, op, session) => {
     } catch(e) { logFn('status update refused: ' + networkText(e.message), 'log-err'); }
     throw new Error('compact refresh failed: ' + finalStatus.detail);
   }
-  if (!finalStatus.ok) throw new Error('compact refresh unresolved; check encryption upgrade status for a same-nonce retry');
+  if (!finalStatus.ok) throw new Error('compact refresh unresolved, check encryption upgrade status for a same-nonce retry');
   try { await api('POST', '/pvac/upgrade_ack', { tx_hash: txHash }, session); } catch(e) {}
   logFn('compact refresh confirmed (continuing ' + op + ')', 'log-ok');
   invalidateCurrentAddressState();
@@ -2790,20 +2966,20 @@ const readPrivateStatus = async (session, logFn, op, left = privateStatusReads) 
   });
   if (st && st.mode !== 'unavailable') return st;
   if (left <= 1)
-    throw new Error('encrypted balance status unavailable: ' + (st?.reason || 'no reply') + '; ' + op + ' was not sent');
-  logFn('encrypted balance status unavailable; reading again', 'log-info');
+    throw new Error('encrypted balance status unavailable: ' + (st?.reason || 'no reply') + ', ' + op + ' was not sent');
+  logFn('encrypted balance status unavailable, reading again', 'log-info');
   await new Promise(resolve => setTimeout(resolve, privateStatusPauseMs));
   return readPrivateStatus(session, logFn, op, left - 1);
 };
 
 async function privateTxFinal(txHash, logFn) {
-  if (!txHash) throw new Error('missing transaction hash; check history before retrying');
+  if (!txHash) throw new Error('missing transaction hash, check history before retrying');
   fetchStaging();
   logFn('transaction submitted: ' + txLink(txHash), 'log-info');
   const status = await waitPrivateTx(txHash, logFn);
   if (!status.ok && status.terminal) throw new Error(status.detail || 'transaction rejected');
   if (!status.ok) {
-    logFn('transaction still pending; check history before retrying', 'log-info');
+    logFn('transaction still pending, check history before retrying', 'log-info');
     return false;
   }
   logFn('transaction confirmed', 'log-ok');
@@ -2820,11 +2996,11 @@ const withPrivateRefresh = async (send, pin, logFn, op, session) => {
     logFn('encrypted balance refresh required before ' + op, 'log-info');
     const st = await readPrivateStatus(session, logFn, op);
     if (!statusNeedsPrivateSpendRefresh(st))
-      throw new Error('encrypted balance refresh required before ' + op + ' but status shows none; ' + op + ' was not sent');
+      throw new Error('encrypted balance refresh required before ' + op + ' but status shows none, ' + op + ' was not sent');
     await runPrivateRefresh(st, pin, logFn, op, session);
     return send().catch(again => {
       throw refreshRequired(again)
-        ? new Error(again.message + '; refresh confirmed but ' + op + ' still blocked; ' + op + ' was not sent') : again;
+        ? new Error(again.message + ', refresh confirmed but ' + op + ' still blocked, ' + op + ' was not sent') : again;
     });
   }
 };
@@ -2836,7 +3012,7 @@ async function doDecrypt() {
   var amount = $('dec-amount').value.trim();
   if (!amount || !/^\d+(\.\d{1,6})?$/.test(amount) || parseFloat(amount) <= 0) { logDecrypt('error: invalid amount', 'log-err'); return; }
   var needRaw = Math.round(parseFloat(amount) * 1000000);
-  if (!_encKnown) { logDecrypt('error: private balance unavailable or unreadable; check balance and upgrade status', 'log-err'); return; }
+  if (!_encKnown) { logDecrypt('error: private balance unavailable or unreadable, check balance and upgrade status', 'log-err'); return; }
   if (_encryptedBalanceRaw <= 0) { logDecrypt('error: no encrypted balance to decrypt', 'log-err'); return; }
   if (needRaw > _encryptedBalanceRaw) { logDecrypt('error: insufficient encrypted balance: have ' + fmtOct(_encryptedBalanceRaw) + ', need ' + amount + ' oct', 'log-err'); return; }
   if (!validateFee('dec-fee', 'decrypt')) { logDecrypt('error: invalid fee - must be integer >= ' + feeMinimum('decrypt'), 'log-err'); return; }
@@ -2889,7 +3065,7 @@ async function doStealthSend() {
   if (!validAddr(to)) { logStealth('error: invalid recipient address', 'log-err'); return; }
   if (!amount || !/^\d+(\.\d{1,6})?$/.test(amount) || parseFloat(amount) <= 0) { logStealth('error: invalid amount', 'log-err'); return; }
   var needRaw = Math.round(parseFloat(amount) * 1000000);
-  if (!_encKnown) { logStealth('error: private balance unavailable or unreadable; check balance and upgrade status', 'log-err'); return; }
+  if (!_encKnown) { logStealth('error: private balance unavailable or unreadable, check balance and upgrade status', 'log-err'); return; }
   if (_encryptedBalanceRaw <= 0) { logStealth('error: no encrypted balance - encrypt funds first', 'log-err'); return; }
   if (needRaw > _encryptedBalanceRaw) { logStealth('error: insufficient encrypted balance: have ' + fmtOct(_encryptedBalanceRaw) + ', need ' + amount + ' oct', 'log-err'); return; }
   if (!validateFee('stealth-fee', 'stealth')) { logStealth('error: invalid fee - must be integer >= ' + feeMinimum('stealth'), 'log-err'); return; }
@@ -3370,6 +3546,7 @@ async function doCompile() {
   _compiledDeployPayload = null;
   _compiledProgramEnvelope = null;
   _compiledProgramMinimum = null;
+  $('ct-bytecode').value = '';
   renderVerificationReport(null);
   var source = $('ct-source').value;
   var lang = $('ct-lang').value;
@@ -3382,6 +3559,7 @@ async function doCompile() {
     _compiledDeployPayload = res.deploy_payload || null;
     _compiledProgramEnvelope = res.program_envelope || null;
     _compiledProgramMinimum = res.program_min_ou || null;
+    compiledWork.set('cap', Object.freeze({payload: _compiledDeployPayload, value: res.program_work_cap || null}));
     applyProgramDeployFee(_compiledDeployPayload, _compiledProgramMinimum);
     const ver = res.version ? ('AppliedML ' + escapeHtml(res.version) + ' - ') : '';
     let msg = ver + 'compiled: ' + escapeHtml(String(res.instructions)) + ' instructions, ' + escapeHtml(String(res.size)) + ' bytes';
@@ -3395,13 +3573,13 @@ async function doCompile() {
       var disEl = $('ct-disasm-code');
       if (disEl) disEl.innerHTML = highlightDisasm(res.disasm);
     }
+    _compiledCertificate = res.certificate || null;
     if (res.verification) {
       _compiledVerification = res.verification;
-      _compiledCertificate = res.certificate || null;
-      renderVerificationReport(res.verification, _compiledCertificate);
-      msg += ' | ' + verificationLabel(res.verification);
-      showResult('ct-compile-result', verificationLevel(res.verification) !== 'error', msg + (verificationLevel(res.verification) === 'error' ? ' (deploy not blocked yet)' : ''));
-      logVerificationTrace(res.verification);
+      renderVerificationReport(res.verification, _compiledCertificate, res.verification_matched);
+      if (res.verification_matched === true) msg += ' | ' + verificationLabel(res.verification);
+      showCompileResult(msg, res.verification, res.verification_matched === true);
+      logVerificationTrace(res.verification, res.verification_matched);
     }
     showBottomPanels();
     consoleLog('info', msg);
@@ -3459,13 +3637,28 @@ function verificationLevel(v) {
   return 'safe';
 }
 
-function verificationLabel(v) {
+function verificationLabel(v, matched = true) {
+  if (!matched) return 'node report, not checked against the package';
   var level = verificationLevel(v);
   if (level === 'safe') return 'formal verification = safe';
   if (level === 'warning') return 'formal verification = warning';
   if (level === 'error') return 'formal verification = error';
   return 'formal verification = unavailable';
 }
+
+const compileNote = (v, matched) => {
+  if (!v) return null;
+  if (!matched) return { tone: 'warn', text: 'formal verification = unchecked | ' + verificationLabel(v, false) };
+  if (verificationLevel(v) === 'error') return { tone: 'error', text: verificationLabel(v) + ' (deploy not blocked yet)' };
+  return null;
+};
+
+const showCompileResult = (msg, v, matched) => {
+  showResult('ct-compile-result', true, msg);
+  const note = compileNote(v, matched);
+  const el = $('ct-compile-result');
+  if (note && el) el.insertAdjacentHTML('beforeend', '<div class="result-msg result-' + note.tone + '">' + escapeHtml(note.text) + '</div>');
+};
 
 function verificationResultHtml(v) {
   if (!v) return '';
@@ -3476,7 +3669,7 @@ function verificationResultHtml(v) {
     ' warnings = ' + escapeHtml(String(v.warnings || 0)) + '</span>';
 }
 
-function renderVerificationReport(v, cert) {
+function renderVerificationReport(v, cert, matched = false) {
   var el = $('ct-verify-output');
   if (!el) return;
   if (!v) {
@@ -3484,6 +3677,8 @@ function renderVerificationReport(v, cert) {
     return;
   }
   var h = '';
+  h += '<div class="console-line ' + (matched ? 'info' : 'warn') + '">verification_match = '
+    + escapeHtml(matched ? 'verification text matches the checked package' : 'node report, not checked against the package') + '</div>';
   h += '<div class="console-line info">schema = ' + escapeHtml(v.schema || '-') + '</div>';
   h += '<div class="console-line info">engine = ' + escapeHtml(v.engine || '-') + '</div>';
   h += '<div class="console-line info">proof_model = ' + escapeHtml(v.proof_model || '-') + '</div>';
@@ -3493,7 +3688,9 @@ function renderVerificationReport(v, cert) {
     h += '<div class="console-line info">bytecode_hash = ' + escapeHtml(cert.bytecode_hash || '-') + '</div>';
     h += '<div class="console-line info">verification_hash = ' + escapeHtml(cert.verification_hash || '-') + '</div>';
   }
-  h += '<div class="console-line ' + (verificationLevel(v) === 'error' ? 'error' : 'info') + '">safety = ' + escapeHtml(verificationLevel(v)) + ' | errors = ' + escapeHtml(String(v.errors || 0)) + ' | warnings = ' + escapeHtml(String(v.warnings || 0)) + '</div>';
+  h += '<div class="console-line ' + (!matched ? 'warn' : verificationLevel(v) === 'error' ? 'error' : 'info') + '">safety = '
+    + escapeHtml(matched ? verificationLevel(v) : 'unchecked') + ' | errors = ' + escapeHtml(String(v.errors || 0))
+    + ' | warnings = ' + escapeHtml(String(v.warnings || 0)) + '</div>';
   var trace = Array.isArray(v.trace) ? v.trace : [];
   for (var i = 0; i < trace.length; i++) {
     var t = trace[i] || {};
@@ -3520,10 +3717,10 @@ function renderVerificationReport(v, cert) {
   el.innerHTML = h;
 }
 
-function logVerificationTrace(v) {
+function logVerificationTrace(v, matched = true) {
   if (!v) return;
-  consoleLog(verificationLevel(v) === 'error' ? 'error' : 'info',
-    verificationLabel(v) + ' | errors = ' + (v.errors || 0) + ' | warnings = ' + (v.warnings || 0));
+  consoleLog(matched ? (verificationLevel(v) === 'error' ? 'error' : 'info') : 'warn',
+    verificationLabel(v, matched) + ' | errors = ' + (v.errors || 0) + ' | warnings = ' + (v.warnings || 0));
   var trace = Array.isArray(v.trace) ? v.trace : [];
   for (var i = 0; i < trace.length; i++) {
     var t = trace[i] || {};
@@ -3607,25 +3804,7 @@ function editorUpdateWithLiveCompile() {
   }, 1500);
 }
 
-function updateStorageView(storage) {
-  var el = $('ct-storage-output');
-  if (!el || !storage) return;
-  var keys = Object.keys(storage).sort();
-  if (keys.length === 0) {
-    el.innerHTML = '<div style="color:#666">no storage entries</div>';
-    return;
-  }
-  var html = '';
-  for (var i = 0; i < keys.length; i++) {
-    var k = keys[i];
-    var v = storage[k];
-    if (typeof v === 'string' && v.length > 80) v = v.slice(0, 80) + '...';
-    html += '<div class="storage-row"><span class="storage-key">' +
-      escapeHtml(k) + '</span><span class="storage-val">' +
-      escapeHtml(String(v)) + '</span></div>';
-  }
-  el.innerHTML = html;
-}
+const updateStorageView = storage => StoragePanel.merge(storage);
 
 async function doPreviewDeploy() {
   clearResult('ct-deploy-result');
@@ -3638,22 +3817,6 @@ async function doPreviewDeploy() {
   } catch (e) {
     showResult('ct-deploy-result', false, e.message);
   }
-}
-
-function verifySourceRetry(addr, source, depFiles, attempts) {
-  if (attempts <= 0) return;
-  setTimeout(async function() {
-    try {
-      var payload = { address: addr, source: source };
-      if (depFiles && depFiles.length > 0) payload.files = depFiles;
-      var res = await api('POST', '/contract/verify', payload);
-      var safety = res.verification ? ' - ' + verificationResultHtml(res.verification) : '';
-      showResult('ct-deploy-result', true,
-        'deployed to <span class="mono">' + escapeHtml(addr) + '</span> - <strong>source verified</strong>' + safety);
-    } catch (e) {
-      verifySourceRetry(addr, source, depFiles, attempts - 1);
-    }
-  }, 12000);
 }
 
 const deployArgs = (text, certificate) => {
@@ -3678,41 +3841,56 @@ async function doDeploy() {
     showResult('ct-deploy-result', false, e.message);
     return;
   }
-  if (!validateFee('ct-deploy-fee', 'deploy')) { feeError('ct-deploy-result', 'ct-deploy-fee', 'deploy'); return; }
-  const sourceChecked = Boolean(_compiledDeployPayload);
-  if (sourceChecked) {
-    if (!_compiledProgramEnvelope || bytecode !== _compiledProgramEnvelope) {
-      showResult('ct-deploy-result', false,
-        'compiled Program changed - compile again before deployment');
-      return;
-    }
-    const minimum = parseInt(
-      _compiledProgramMinimum || programDeployMinimum(_compiledDeployPayload));
-    const provided = parseInt($('ct-deploy-fee').value || '0');
-    if (provided !== minimum) {
-      showResult('ct-deploy-result', false,
-        'invalid fee - source deploy requires exactly ' + minimum);
-      return;
-    }
+  if (!_compiledDeployPayload) {
+    showResult('ct-deploy-result', false, 'program package required');
+    return;
   }
+  if (!_compiledProgramEnvelope || bytecode !== _compiledProgramEnvelope) {
+    showResult('ct-deploy-result', false,
+      'compiled Program changed - compile again before deployment');
+    return;
+  }
+  if (!_compiledProgramMinimum) {
+    showResult('ct-deploy-result', false, 'Program deployment price is unknown. Refresh before approving.');
+    return;
+  }
+  const minimum = _compiledProgramMinimum;
+  const offered = $('ct-deploy-fee').value.trim();
+  if (!/^[1-9][0-9]*$/.test(offered) || BigInt(offered) < BigInt(minimum)) {
+    showResult('ct-deploy-result', false,
+      'invalid fee - source deploy requires at least ' + minimum);
+    return;
+  }
+  if (!validateFee('ct-deploy-fee', 'program_deploy')) { feeError('ct-deploy-result', 'ct-deploy-fee', 'program_deploy'); return; }
   let deployFee;
   let session;
   try {
-    deployFee = feeChoice('ct-deploy-fee', 'deploy');
+    deployFee = feeChoice('ct-deploy-fee', 'program_deploy');
     session = await walletApproval();
   } catch (error) {
     showResult('ct-deploy-result', false, error.message);
     return;
   }
   const deployPayload = _compiledDeployPayload;
+  const cap = compiledWork.get('cap');
+  const deployCap = cap?.payload === deployPayload ? cap.value : null;
+  const capacity = walletChain.get('id') !== DEVNET_CHAIN_ID && typeof deployCap === 'string' && /^[1-9][0-9]*$/.test(deployCap)
+    ? '\nThe fee you sign pays for up to ' + deployCap + ' units of deployment work.' : '';
   const pin = await modalPrompt(
     'confirm program deployment',
-    'enter PIN to deploy this program' + feeTerms(deployFee, '0', 'deploy') + '\nparams: ' + params,
+    'enter PIN to deploy this program' + feeTerms(deployFee, '0', 'program_deploy') + capacity + '\nparams: ' + params,
     { pin: true, btnText: 'deploy' });
   if (!pin) return;
   try {
     var body = { bytecode: bytecode, pin: pin };
-    if (deployPayload) body.deploy_payload = deployPayload;
+    if (deployPayload) {
+      body.deploy_payload = deployPayload;
+      if (_ideProject) {
+        body.files = ideSources();
+      } else {
+        body.source = $('ct-source').value || '';
+      }
+    }
     if (params) body.params = params;
     body.ou = deployFee;
     const res = await api('POST', '/contract/deploy', body, session);
@@ -3720,18 +3898,11 @@ async function doDeploy() {
     var hash = res.tx_hash || '';
     invalidateCurrentAddressState();
     showResult('ct-deploy-result', true,
-      'deployment submitted for <span class="mono">' + escapeHtml(addr) + '</span> - tx: ' + txLink(hash) +
-      (sourceChecked ? ' (source verified)' : ' (verifying source...)'));
+      'deployment submitted for <span class="mono">' + escapeHtml(addr) + '</span> - tx: ' + txLink(hash) + ' (source verified)');
     $('ct-call-addr').value = addr;
     $('ct-info-addr').value = addr;
     var source = _ideProject ? (_ideFiles['main.aml'] || '') : ($('ct-source').value || '');
-    var depFiles = [];
-    if (_ideProject) {
-      for (var path in _ideFiles) {
-        if (path !== 'main.aml') depFiles.push({ path: path, source: _ideFiles[path] });
-      }
-    }
-    if (!sourceChecked && source.trim()) verifySourceRetry(addr, source, depFiles, 5);
+    StoragePanel.watch(addr, source);
     loadDashboard();
   } catch (e) {
     showResult('ct-deploy-result', false, e.message);
@@ -3739,54 +3910,79 @@ async function doDeploy() {
 }
 
 async function doContractCall() {
+  const run = async (attempt = 0, previousNeeded = '') => {
   clearResult('ct-call-result');
-  var addr = $('ct-call-addr').value.trim();
-  var method = $('ct-call-method').value.trim();
+  const addr = $('ct-call-addr').value.trim();
+  const method = $('ct-call-method').value.trim();
   if (!addr) { showResult('ct-call-result', false, 'program address required'); return; }
   if (!method) { showResult('ct-call-result', false, 'method name required'); return; }
-  const params_str = $('ct-call-params').value.trim() || '[]';
+  if (attempt >= 3) {
+    showResult('ct-call-result', false, 'Call cost keeps changing. Refresh and approve again.');
+    return;
+  }
+  const paramsText = $('ct-call-params').value.trim() || '[]';
   let params;
-  try { params = AmountUnits.paramText(params_str); } catch (e) {
-    showResult('ct-call-result', false, e.message);
+  try { params = AmountUnits.paramText(paramsText); } catch (error) {
+    showResult('ct-call-result', false, error.message);
     return;
   }
   const amount = $('ct-call-amount').value.trim() || '0';
-  let amount_raw;
+  const amountRaw = (() => {
   try {
-    amount_raw = parseUnits(amount, 6);
+    return parseUnits(amount, 6);
   } catch (error) {
     showResult('ct-call-result', false, error.message);
     return;
   }
+  })();
+  if (amountRaw === undefined) return;
   if (!validateFee('ct-call-fee', 'call')) { feeError('ct-call-result', 'ct-call-fee', 'call'); return; }
   let callFee;
   let session;
+  const quote = await (async () => {
   try {
-    callFee = feeChoice('ct-call-fee', 'call');
     session = await walletApproval();
+    const query = 'work=1&address=' + encodeURIComponent(addr) + '&method=' + encodeURIComponent(method)
+      + '&params=' + encodeURIComponent(params) + '&amount=' + encodeURIComponent(amountRaw);
+    const info = await api('GET', '/program/info?' + query, null, session);
+    const estimate = CallEstimate.inspect(info.call_estimate);
+    CallEstimate.withDefault($('ct-call-fee'), estimate, previousNeeded);
+    callFee = feeChoice('ct-call-fee', 'call');
+    return { estimate, work: CallEstimate.terms(estimate, callFee) };
   } catch (error) {
     showResult('ct-call-result', false, error.message);
     return;
   }
+  })();
+  if (quote === undefined) return;
+  const { estimate, work } = quote;
   const pin = await modalPrompt(
     'confirm program call',
     'program: ' + addr + '\nmethod: ' + method + '\namount: ' + amount + ' OCT'
-      + feeTerms(callFee, amount, 'call') + '\nparams: ' + params,
+      + feeTerms(callFee, amount, 'call') + work + '\nparams: ' + params,
     { pin: true, btnText: 'send call' });
   if (!pin) return;
   try {
-    const callBody = { address: addr, method: method, params_raw: params, amount: amount_raw, pin: pin };
+    const callBody = CallEstimate.attach(
+      { address: addr, method: method, params_raw: params, amount: amountRaw, pin: pin },
+      estimate);
     callBody.ou = callFee;
     const res = await api('POST', '/contract/call', callBody, session);
-    var hash = res.tx_hash || '';
+    const hash = res.tx_hash || '';
     invalidateCurrentAddressState();
     showResult('ct-call-result', true, 'program call submitted - tx: ' + txLink(hash));
     consoleLog('event', 'call ' + method + '() -> tx ' + (hash ? hash.slice(0,16) + '...' : ''));
+    StoragePanel.changed(addr);
     loadDashboard();
-  } catch (e) {
-    showResult('ct-call-result', false, e.message);
-    consoleLog('error', 'call ' + method + '() failed: ' + e.message);
+  } catch (error) {
+    if (error.status === 409 && error.callEstimate && attempt < 2) {
+      return run(attempt + 1, estimate.ou_needed);
+    }
+    showResult('ct-call-result', false, error.message);
+    consoleLog('error', 'call ' + method + '() failed: ' + error.message);
   }
+  };
+  return run(0, '');
 }
 
 async function expandEncParams(params_str) {
@@ -3954,7 +4150,11 @@ async function doContractInfo() {
 async function doContractReceipt() {
   clearResult('ct-info-result');
   var addr = $('ct-info-addr').value.trim();
-  if (!addr) { showResult('ct-info-result', false, 'enter a tx hash to lookup receipt'); return; }
+  if (validAddr(addr)) {
+    showResult('ct-info-result', true, 'receipt lookup needs a transaction hash | calls of this program: ' + addrLink(addr));
+    return;
+  }
+  if (!/^[a-f0-9]{64}$/.test(addr)) { showResult('ct-info-result', false, 'enter a 64-character transaction hash'); return; }
   try {
     var res = await api('GET', '/contract/receipt?hash=' + encodeURIComponent(addr));
     var h = '<table class="detail-table">';
@@ -4154,14 +4354,20 @@ async function doTokenTransfer() {
   if (!validateFee('tok-fee', 'call')) { feeError('tok-transfer-result', 'tok-fee', 'call'); return; }
   try {
     const token = {..._selectedToken};
-    const tokFee = feeChoice('tok-fee', 'call');
     const session = await walletApproval();
+    const transferParams = '[' + JSON.stringify(to) + ',' + rawAmount + ']';
+    const query = 'work=1&address=' + encodeURIComponent(token.address) + '&method=transfer&params='
+      + encodeURIComponent(transferParams) + '&amount=0';
+    const estimate = CallEstimate.inspect((await api('GET', '/program/info?' + query, null, session)).call_estimate);
+    CallEstimate.withDefault($('tok-fee'), estimate);
+    const tokFee = feeChoice('tok-fee', 'call');
+    const work = CallEstimate.terms(estimate, tokFee);
     const pin = await modalPrompt('confirm token transfer', 'token: ' + token.address
       + '\nlabel (untrusted): ' + tokenSymbol(token.symbol)
       + '\namount: ' + humanAmt + '\nraw units: ' + rawAmount + '\ndecimals (RPC): ' + token.decimals
-      + '\nrecipient: ' + to + feeTerms(tokFee, '0', 'call'), { pin: true, btnText: 'transfer' });
+      + '\nrecipient: ' + to + feeTerms(tokFee, '0', 'call') + work, { pin: true, btnText: 'transfer' });
     if (!pin) { showResult('tok-transfer-result', false, 'transfer cancelled'); return; }
-    const tokBody = {token: token.address, to, amount: rawAmount, pin, ou: tokFee};
+    const tokBody = {...CallEstimate.attach({token: token.address, to, amount: rawAmount, pin}, estimate), ou: tokFee};
     const res = await api('POST', '/token/transfer', tokBody, session);
     var txHash = res.hash || res.tx_hash || '';
     invalidateCurrentAddressState();
@@ -4194,11 +4400,16 @@ async function loadHistory() {
   const epoch = _historyEpoch;
   const draw = ++_historyDraw;
   const current = () => _historyEpoch === epoch && _historyDraw === draw;
+  _historyHeld = -1;
   var cached = _historySource ? null : peekHistoryPage(_walletAddr, _historyLimit, _historyOffset);
-  if (!cached) $('history-list').innerHTML = '<div class="loading">loading...</div>';
+  if (!cached && !_historyWaits.has(_walletAddr)) $('history-list').innerHTML = '<div class="loading">loading...</div>';
   $('history-more').innerHTML = '';
   var rendered = false;
   try {
+    if (!cached && !_historySource) {
+      cached = await savedHistoryPage(_historyLimit, _historyOffset);
+      if (!current()) return;
+    }
     if (cached) {
       rendered = true;
       var cachedTxs = historyRows(cached.response);
@@ -4218,7 +4429,9 @@ async function loadHistory() {
     }
     var res = await fetchHistoryPage(_historyLimit, _historyOffset, false, _historySource);
     if (!current()) return;
+    if (!_historySource && _historyOffset === 0) retryWaiting(res, () => { if (current()) loadHistory(); });
     var txs = historyRows(res);
+    if (res.history_partial) _historyHeld = _historyOffset;
     $('hist-total').textContent = String(res.total || 0);
     $('history-more').innerHTML = historyNav(res);
     if (txs.length === 0 && _historyOffset === 0) {
@@ -4250,15 +4463,17 @@ async function loadHistoryAppend() {
   const current = () => _historyEpoch === epoch && _historyDraw === draw;
   var btn = $('history-more').querySelector('button');
   if (btn) { btn.disabled = true; btn.textContent = 'loading...'; }
-  const nextOffset = _historyOffset + _historyLimit;
+  const nextOffset = _historyHeld >= 0 ? _historyHeld : _historyOffset + _historyLimit;
   try {
     var res = await fetchHistoryPage(_historyLimit, nextOffset, false, _historySource);
     if (!current()) return;
-    _historyOffset = nextOffset;
+    const partial = Boolean(res.history_partial);
+    _historyHeld = partial ? nextOffset : -1;
+    if (!partial) _historyOffset = nextOffset;
     var txs = historyRows(res);
     $('hist-total').textContent = String(res.total || txs.length);
     if (txs.length === 0) {
-      $('history-more').innerHTML = '<div class="staging-empty">no more transactions</div>';
+      $('history-more').innerHTML = partial ? historyNav(res) : '<div class="staging-empty">no more transactions</div>';
       return;
     }
     renderHistoryTxs(txs, true);
@@ -4367,11 +4582,19 @@ const copyApiKey = async () => {
   }
 };
 
+const showSigningDomain = open => {
+  $('settings-domain-row').style.display = open ? '' : 'none';
+  $('settings-domain-show').style.display = open ? 'none' : '';
+};
+
 async function loadSettings() {
   resetApiKey();
   try {
     var w = await api('GET', '/wallet');
-    $('settings-rpc').value = w.rpc_url || 'https://devnet.octrascan.io/rpc';
+    $('settings-rpc').value = w.rpc_url || NETWORKS.mainnet.rpc;
+    $('settings-chain').value = w.chain_id || '';
+    $('settings-domain').value = w.signing_domain || '';
+    showSigningDomain(!!w.signing_domain && w.signing_domain !== w.chain_id);
     $('settings-explorer').value = w.explorer_url || 'https://octrascan.io';
     $('settings-bridge-signer').value = w.bridge_signer_url || 'https://relayer-002838819188.octra.network';
   } catch (e) {}
@@ -4616,9 +4839,13 @@ function showImportAnother() {
 async function doSaveSettings() {
   clearResult('settings-result');
   var rpc = $('settings-rpc').value.trim();
+  const chainId = $('settings-chain').value.trim();
+  const typedDomain = $('settings-domain').value.trim();
+  const domainShown = $('settings-domain-row').style.display !== 'none';
   var explorer = $('settings-explorer').value.trim();
   var bridgeSigner = $('settings-bridge-signer').value.trim();
   if (!rpc) { showResult('settings-result', false, 'rpc url required'); return; }
+  if (!chainId) { showResult('settings-result', false, 'chain id required'); return; }
   if (walletOperationInProgress()) {
     showResult('settings-result', false, 'wait for the current wallet operation to finish');
     return;
@@ -4626,6 +4853,7 @@ async function doSaveSettings() {
   try {
     var wallet = await api('GET', '/wallet');
     if (walletOperationInProgress()) throw new Error('wait for the current wallet operation to finish');
+    const signingDomain = domainShown ? typedDomain : chainId === wallet.chain_id ? wallet.signing_domain || '' : '';
     var pin = await modalPrompt('confirm settings change',
       'enter PIN to change network endpoints'
       + '\nother idle tabs reload after a change. unsaved form state in those tabs is lost'
@@ -4634,10 +4862,13 @@ async function doSaveSettings() {
     if (!pin) { showResult('settings-result', false, 'settings change cancelled'); return; }
     if (walletOperationInProgress()) throw new Error('wallet operation started while waiting for PIN');
     var settingsChanged = rpc !== wallet.rpc_url
+      || chainId !== wallet.chain_id || signingDomain !== wallet.signing_domain
       || (explorer || wallet.explorer_url || '') !== (wallet.explorer_url || '')
       || bridgeSigner !== (wallet.bridge_signer_url || '');
     var resp = await api('POST', '/settings', {
       rpc_url: rpc,
+      chain_id: chainId,
+      signing_domain: signingDomain,
       explorer_url: explorer,
       bridge_signer_url: bridgeSigner,
       expected_wallet: wallet.address,
@@ -4646,15 +4877,17 @@ async function doSaveSettings() {
     });
     if (explorer) _explorerUrl = explorer.replace(/\/+$/, '');
     try { _rpcHost = new URL(rpc).hostname; } catch(e) { _rpcHost = rpc; }
-    updateNetworkPicker(rpc);
+    updateNetworkPicker(rpc, chainId);
     if (resp && resp.generation) _walletGeneration = String(resp.generation);
     if (settingsChanged) notifyNetworkChanged();
     if (resp && resp.cache_cleared) {
+      clearCompiledProgram();
       resetApiKey(true);
       clearAllAddressRuntime();
       resetClaimState();
       dropAllPersistedRuntime();
       _cachedBal = null;
+      forgetPrice();
       _historyOffset = 0;
       _tokens = [];
       _tokensLoaded = false;
@@ -4885,7 +5118,7 @@ function modalDoImport() {
   }
   showPinSetup(_recoveryAddress ? 'recover' : 'import');
   $('modal-sub').textContent = _recoveryAddress
-    ? 'set a new PIN; your old wallet file will be kept'
+    ? 'set a new PIN, your old wallet file will be kept'
     : 'set a PIN for your wallet';
 }
 
@@ -5035,7 +5268,7 @@ async function loadWalletInfo() {
     }
     if (w.explorer_url) _explorerUrl = w.explorer_url.replace(/\/+$/, '');
     if (w.rpc_url) try { _rpcHost = new URL(w.rpc_url).hostname; } catch(e) { _rpcHost = w.rpc_url; }
-    updateNetworkPicker(w.rpc_url);
+    updateNetworkPicker(w.rpc_url, w.chain_id || '');
     _hasMasterSeed = !!w.has_master_seed;
     $('hdr-addr').innerHTML = '<span class="mono">' + _walletAddr + '</span>';
     $('hdr-logout').style.display = '';
@@ -5135,7 +5368,7 @@ function startRefreshTimer() {
     var hist = $('view-history');
     if (dash && dash.classList.contains('active')) loadDashboard();
     if (tok && tok.classList.contains('active')) loadTokens();
-    if (hist && hist.classList.contains('active') && _historyOffset === 0) loadHistory();
+    if (hist && hist.classList.contains('active') && _historyOffset === 0 && _historyHeld <= 0) loadHistory();
   }, 15000);
 }
 
@@ -5249,7 +5482,8 @@ function wireDelegation() {
     closeTokenTransfer, onLangChange, editorUpdateWithLiveCompile, doCompile,
     loadTemplate, doPreviewDeploy, doDeploy, doContractCall, doContractView,
     doFheEncrypt, doFheDecrypt, doContractInfo, doContractReceipt, doVerifyContract,
-    switchNetwork, dismissNetworkNotice, doSaveSettings, doChangePin, showApiKey, copyApiKey, resetApiKey, goBack, switchView, switchImportTab, switchBottomTab,
+    switchNetwork, dismissNetworkNotice, doSaveSettings,
+    showSigningDomain: () => showSigningDomain(true), doChangePin, showApiKey, copyApiKey, resetApiKey, goBack, switchView, switchImportTab, switchBottomTab,
     ideCloseProject, ideExportZip, ideNewFile, ideOpenFile, ideCloseTab, ideNewProject,
     ideLoadProject, ideDeleteProject, showTx, retrySavedTx, discardSavedTx, claimSelected, refreshPendingClaims, openTokenTransfer,
     loadMoreHistory, loadHistorySource, revealPrivateKeys, doSwitchAccount, doChangePinForWallet,
